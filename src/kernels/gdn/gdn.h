@@ -24,6 +24,7 @@ struct Shape {
     int conv_k = 4;
     float rms_eps = 1e-6f;
     HeadMap head_map = HeadMap::grouped;
+    bool persist_state_l2 = false;
 
     [[nodiscard]] constexpr int key_dim() const noexcept { return k_heads * head_dim; }
     [[nodiscard]] constexpr int value_dim() const noexcept { return v_heads * head_dim; }

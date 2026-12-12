@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -24,9 +25,12 @@ compute_gates_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* _
     if (idx >= total) return;
     const int h = idx % v_heads;
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
-    const float a_val = __bfloat162float(a[idx]) + dt_bias[h];
+    const float dt_b = dt_bias[h];
+    pdl_wait();
+    const float a_val = __bfloat162float(a[idx]) + dt_b;
     g_out[idx] = neg_a * detail::softplus_f32(a_val);
     beta_out[idx] = sigmoid_f32(__bfloat162float(b[idx]));
+    pdl_trigger();
 }
 
 template <int k_head_dim>
@@ -39,24 +43,39 @@ struct VecTraits<128> {
 
     __device__ __forceinline__ static Vec zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
 
-    template <class StateT>
+    template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static Vec load_state(const StateT* p) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            const uint2 u = l2::load_u32x2_cs(p);
+            const uint2 u =
+                k_evict ? l2::load_u32x2_cs(p) : *reinterpret_cast<const uint2*>(p);
             const float2 p0 = unpack_f16x2(u.x);
             const float2 p1 = unpack_f16x2(u.y);
             return make_float4(p0.x, p0.y, p1.x, p1.y);
         } else {
-            return l2::load_f32x4_cs(p);
+            if constexpr (k_evict) return l2::load_f32x4_cs(p);
+            else {
+                const uint64_t pol = l2::policy<l2::Evict::last>();
+                const uint4 u = l2::ld_kv<l2::Evict::last>(p, pol);
+                return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                                   __uint_as_float(u.z), __uint_as_float(u.w));
+            }
         }
     }
 
-    template <class StateT>
+    template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            l2::store_u32x2_cs(p, make_uint2(pack_f16x2(v.x, v.y), pack_f16x2(v.z, v.w)));
+            const uint2 u = make_uint2(pack_f16x2(v.x, v.y), pack_f16x2(v.z, v.w));
+            if constexpr (k_evict) l2::store_u32x2_cs(p, u);
+            else *reinterpret_cast<uint2*>(p) = u;
         } else {
-            l2::store_f32x4_cs(p, v);
+            if constexpr (k_evict) l2::store_f32x4_cs(p, v);
+            else {
+                const uint64_t pol = l2::policy<l2::Evict::last>();
+                const uint4 u = make_uint4(__float_as_uint(v.x), __float_as_uint(v.y),
+                                           __float_as_uint(v.z), __float_as_uint(v.w));
+                l2::st16<l2::Evict::last>(p, u, pol);
+            }
         }
     }
 
@@ -83,21 +102,26 @@ struct VecTraits<64> {
 
     __device__ __forceinline__ static Vec zero() { return make_float2(0.0f, 0.0f); }
 
-    template <class StateT>
+    template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static Vec load_state(const StateT* p) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            return unpack_f16x2(l2::load_u32_cs(p));
+            return unpack_f16x2(k_evict ? l2::load_u32_cs(p)
+                                        : *reinterpret_cast<const uint32_t*>(p));
         } else {
-            return l2::load_f32x2_cs(p);
+            if constexpr (k_evict) return l2::load_f32x2_cs(p);
+            else return *reinterpret_cast<const float2*>(p);
         }
     }
 
-    template <class StateT>
+    template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            l2::store_u32_cs(p, pack_f16x2(v.x, v.y));
+            const uint32_t u = pack_f16x2(v.x, v.y);
+            if constexpr (k_evict) l2::store_u32_cs(p, u);
+            else *reinterpret_cast<uint32_t*>(p) = u;
         } else {
-            l2::store_f32x2_cs(p, v);
+            if constexpr (k_evict) l2::store_f32x2_cs(p, v);
+            else *reinterpret_cast<float2*>(p) = v;
         }
     }
 
@@ -119,7 +143,8 @@ struct VecTraits<64> {
     }
 };
 
-template <int k_head_dim, class StateT, class OutT, bool k_tiled_heads, bool k_fused_gates>
+template <int k_head_dim, class StateT, class OutT, bool k_tiled_heads, bool k_fused_gates,
+          bool k_evict_state = true>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
                          const __nv_bfloat16* __restrict__ v, const float* __restrict__ g,
@@ -147,9 +172,12 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = V::template load_state<StateT>(state_in + off0);
-    Vec s1 = V::template load_state<StateT>(state_in + off1);
+    const float neg_a = k_fused_gates ? (a_is_neg_exp ? a_log[h] : -expf(a_log[h])) : 0.0f;
+    const float dt_b = k_fused_gates ? dt_bias[h] : 0.0f;
 
+    pdl_wait();
+    Vec s0 = V::template load_state<StateT, k_evict_state>(state_in + off0);
+    Vec s1 = V::template load_state<StateT, k_evict_state>(state_in + off1);
     Vec qv = V::load_bf16(q + static_cast<std::size_t>(hk) * k_head_dim + i0);
     Vec kv = V::load_bf16(k + static_cast<std::size_t>(hk) * k_head_dim + i0);
     const float qinv = rsqrtf(warp_reduce_sum(V::dot(qv, qv)) + eps) * inv_sqrt_d;
@@ -160,8 +188,7 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
     float decay;
     float beta_t;
     if constexpr (k_fused_gates) {
-        const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
-        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_bias[h]);
+        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
         decay = expf(g_val);
         beta_t = sigmoid_f32(__bfloat162float(b[h]));
     } else {
@@ -185,13 +212,14 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
     if (lane == 0) {
         detail::store_out_pair<OutT>(out + static_cast<std::size_t>(h) * k_head_dim + j0, o0, o1);
     }
+    pdl_trigger();
 
-    V::template store_state<StateT>(state_out + off0, s0);
-    V::template store_state<StateT>(state_out + off1, s1);
+    V::template store_state<StateT, k_evict_state>(state_out + off0, s0);
+    V::template store_state<StateT, k_evict_state>(state_out + off1, s1);
 }
 
 template <int k_head_dim, class StateT, class OutT, class SnapT, bool k_tiled_heads,
-          bool k_fused_gates>
+          bool k_fused_gates, bool k_evict_state = true>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
                       const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
@@ -222,16 +250,16 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<StateT>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<StateT>(state_in + off1) : V::zero();
-    if (eff_commit == 0 && state_out) {
-        V::template store_state<StateT>(state_out + off0, s0);
-        V::template store_state<StateT>(state_out + off1, s1);
-    }
-
     const float neg_a = k_fused_gates ? (a_is_neg_exp ? a_log[h] : -expf(a_log[h])) : 0.0f;
     const float dt_b = k_fused_gates ? dt_bias[h] : 0.0f;
 
+    pdl_wait();
+    Vec s0 = state_in ? V::template load_state<StateT, k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<StateT, k_evict_state>(state_in + off1) : V::zero();
+    if (eff_commit == 0 && state_out) {
+        V::template store_state<StateT, k_evict_state>(state_out + off0, s0);
+        V::template store_state<StateT, k_evict_state>(state_out + off1, s1);
+    }
     for (int t = 0; t < tokens; ++t) {
         Vec qv = V::load_bf16(q + static_cast<std::size_t>(t) * q_stride +
                               static_cast<std::size_t>(hk) * k_head_dim + i0);
@@ -276,17 +304,18 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
 
         if (state_snapshots && t < eff_snap) {
             const std::size_t snap_base = static_cast<std::size_t>(t) * state_layer_stride;
-            V::template store_state<SnapT>(state_snapshots + snap_base + off0, s0);
-            V::template store_state<SnapT>(state_snapshots + snap_base + off1, s1);
+            V::template store_state<SnapT, true>(state_snapshots + snap_base + off0, s0);
+            V::template store_state<SnapT, true>(state_snapshots + snap_base + off1, s1);
         }
         if (t + 1 == eff_commit && state_out) {
-            V::template store_state<StateT>(state_out + off0, s0);
-            V::template store_state<StateT>(state_out + off1, s1);
+            V::template store_state<StateT, k_evict_state>(state_out + off0, s0);
+            V::template store_state<StateT, k_evict_state>(state_out + off1, s1);
         }
     }
+    pdl_trigger();
 }
 
-template <bool k_tiled_heads>
+template <bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_norm_gated_128_q8_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
@@ -321,16 +350,16 @@ recurrent_step_norm_gated_128_q8_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
-    if (eff_commit == 0 && state_out) {
-        V::template store_state<float>(state_out + off0, s0);
-        V::template store_state<float>(state_out + off1, s1);
-    }
-
+    Vec s0 = state_in ? V::template load_state<float, k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float, k_evict_state>(state_in + off1) : V::zero();
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
+    pdl_wait();
+    if (eff_commit == 0 && state_out) {
+        V::template store_state<float, k_evict_state>(state_out + off0, s0);
+        V::template store_state<float, k_evict_state>(state_out + off1, s1);
+    }
     for (int t = 0; t < tokens; ++t) {
         Vec qv = V::load_bf16(q + static_cast<std::size_t>(t) * q_stride +
                               static_cast<std::size_t>(hk) * k_head_dim + i0);
@@ -368,12 +397,12 @@ recurrent_step_norm_gated_128_q8_kernel(
 
         if (state_snapshots && t < eff_snap) {
             const std::size_t snap_base = static_cast<std::size_t>(t) * state_layer_stride;
-            V::template store_state<__half>(state_snapshots + snap_base + off0, s0);
-            V::template store_state<__half>(state_snapshots + snap_base + off1, s1);
+            V::template store_state<__half, true>(state_snapshots + snap_base + off0, s0);
+            V::template store_state<__half, true>(state_snapshots + snap_base + off1, s1);
         }
         if (t + 1 == eff_commit && eff_commit < tokens && state_out) {
-            V::template store_state<float>(state_out + off0, s0);
-            V::template store_state<float>(state_out + off1, s1);
+            V::template store_state<float, k_evict_state>(state_out + off0, s0);
+            V::template store_state<float, k_evict_state>(state_out + off1, s1);
         }
     }
 
@@ -397,14 +426,15 @@ recurrent_step_norm_gated_128_q8_kernel(
                 out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
         }
     }
+    pdl_trigger();
 
     if (eff_commit == tokens && state_out) {
-        V::template store_state<float>(state_out + off0, s0);
-        V::template store_state<float>(state_out + off1, s1);
+        V::template store_state<float, k_evict_state>(state_out + off0, s0);
+        V::template store_state<float, k_evict_state>(state_out + off1, s1);
     }
 }
 
-template <bool k_tiled_heads>
+template <bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_conv_norm_gated_128_q8_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, const float* __restrict__ conv_w,
@@ -444,9 +474,12 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+    Vec s0 = state_in ? V::template load_state<float, k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float, k_evict_state>(state_in + off1) : V::zero();
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
 
+    pdl_wait();
     auto eval_conv = [&](int c, bool shift) -> float {
         const float4 wv =
             __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(c) * 4));
@@ -481,8 +514,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     const float vf0 = s_v[wid * k_rows_per_warp + 0];
     const float vf1 = s_v[wid * k_rows_per_warp + 1];
 
-    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
-    const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_bias[h]);
+    const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
     const float decay = expf(g_val);
     const float beta_t = sigmoid_f32(__bfloat162float(b[h]));
 
@@ -502,8 +534,8 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
         detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
     }
     if (state_out) {
-        V::template store_state<float>(state_out + off0, s0);
-        V::template store_state<float>(state_out + off1, s1);
+        V::template store_state<float, k_evict_state>(state_out + off0, s0);
+        V::template store_state<float, k_evict_state>(state_out + off1, s1);
     }
 
     // Release+acquire __threadfence around atomicAdd on head_counters[hk] orders all out stores
@@ -520,7 +552,10 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
         }
     }
     __syncthreads();
-    if (!s_is_last) return;
+    if (!s_is_last) {
+        pdl_trigger();
+        return;
+    }
 
     for (int vi = wid; vi < v_per_k; vi += k_warps) {
         const int hv = k_tiled_heads ? (vi * k_heads + hk) : (hk * v_per_k + vi);
@@ -528,6 +563,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, true, true>(
             out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane);
     }
+    pdl_trigger();
 
     auto shift_conv = [&](int c) {
         const float h1 = conv_state[1u * ch + c];
@@ -541,7 +577,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     shift_conv(ck);
 }
 
-template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8>
+template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_deferred_norm_gated_128_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
@@ -583,23 +619,25 @@ recurrent_step_deferred_norm_gated_128_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+    Vec s0 = state_in ? V::template load_state<float, k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float, k_evict_state>(state_in + off1) : V::zero();
 
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
+
+    pdl_wait();
     uint64_t load_slots_u64 = 0ULL;
     uint64_t save_slots_u64 = 0ULL;
     if constexpr (k_is_tree) {
         static_assert(alignof(TreeSpec) >= 4);
         static_assert((offsetof(TreeSpec, load_slot) % 4) == 0);
         static_assert((offsetof(TreeSpec, save_slot) % 4) == 0);
-        const auto* ld32 = reinterpret_cast<const uint32_t*>(tree_spec->load_slot);
-        const auto* sv32 = reinterpret_cast<const uint32_t*>(tree_spec->save_slot);
-        load_slots_u64 = static_cast<uint64_t>(__ldg(ld32)) |
-                         (static_cast<uint64_t>(__ldg(ld32 + 1)) << 32);
-        save_slots_u64 = static_cast<uint64_t>(__ldg(sv32)) |
-                         (static_cast<uint64_t>(__ldg(sv32 + 1)) << 32);
+        const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
+        const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
+        load_slots_u64 = static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32))) |
+                         (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32 + 1))) << 32);
+        save_slots_u64 = static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32))) |
+                         (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32 + 1))) << 32);
     }
 
     for (int base = 0; base < tokens; base += k_chunk) {
@@ -693,9 +731,10 @@ recurrent_step_deferred_norm_gated_128_kernel(
                 out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
         }
     }
+    pdl_trigger();
 }
 
-template <int k_head_dim, bool k_tiled_heads>
+template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
                              int v_per_k, float eps, const TreeCommit* __restrict__ commit_dev,
@@ -704,8 +743,12 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
     using Vec = typename V::Vec;
     constexpr int k_elems = V::k_elems;
 
+    pdl_wait();
     const int n = commit_dev ? commit_dev->count : linear_count;
-    if (n <= 0) return;
+    if (n <= 0) {
+        pdl_trigger();
+        return;
+    }
 
     const CommitLayerDesc desc = layers[blockIdx.z];
     const int h = static_cast<int>(blockIdx.x);
@@ -741,8 +784,8 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
                                  static_cast<std::size_t>(j) * k_head_dim +
                                  static_cast<std::size_t>(hl * 4);
         const std::size_t off1 = off0 + 64u;
-        Vec s0 = V::template load_state<float>(desc.rec_state + off0);
-        Vec s1 = V::template load_state<float>(desc.rec_state + off1);
+        Vec s0 = V::template load_state<float, k_evict_state>(desc.rec_state + off0);
+        Vec s1 = V::template load_state<float, k_evict_state>(desc.rec_state + off1);
 
         for (int base = 0; base < n; base += k_max_tree_nodes) {
             const int chunk = min(k_max_tree_nodes, n - base);
@@ -755,8 +798,8 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
                 s_k_c[c][lane] = V::scale(kv_p, kinv_p);
                 if (lane < k_cta_rows) {
                     s_v_c[c][lane] = __bfloat162float(
-                        __ldg(v_base_ptr + static_cast<std::size_t>(t) * qkv_stride +
-                              static_cast<std::size_t>(h) * k_head_dim + j_base + lane));
+                        v_base_ptr[static_cast<std::size_t>(t) * qkv_stride +
+                                   static_cast<std::size_t>(h) * k_head_dim + j_base + lane]);
                 }
                 if (lane == 0) {
                     const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
@@ -785,16 +828,16 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
             }
             if (base + k_max_tree_nodes < n) __syncthreads();
         }
-        V::template store_state<float>(desc.rec_state + off0, s0);
-        V::template store_state<float>(desc.rec_state + off1, s1);
+        V::template store_state<float, k_evict_state>(desc.rec_state + off0, s0);
+        V::template store_state<float, k_evict_state>(desc.rec_state + off1, s1);
     } else {
         const int j0 = j_base + wid * k_rows_per_warp;
         const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
                                  static_cast<std::size_t>(j0) * k_head_dim +
                                  static_cast<std::size_t>(i0);
         const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
-        Vec s0 = V::template load_state<float>(desc.rec_state + off0);
-        Vec s1 = V::template load_state<float>(desc.rec_state + off1);
+        Vec s0 = V::template load_state<float, k_evict_state>(desc.rec_state + off0);
+        Vec s1 = V::template load_state<float, k_evict_state>(desc.rec_state + off1);
         for (int step = 0; step < n; ++step) {
             const int t = commit_dev ? static_cast<int>(commit_dev->path[step]) : step;
             Vec kv = V::load_bf16(k_base + static_cast<std::size_t>(t) * qkv_stride +
@@ -819,13 +862,14 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
             s0 = V::fma(kv, delta0, s0);
             s1 = V::fma(kv, delta1, s1);
         }
-        V::template store_state<float>(desc.rec_state + off0, s0);
-        V::template store_state<float>(desc.rec_state + off1, s1);
+        V::template store_state<float, k_evict_state>(desc.rec_state + off0, s0);
+        V::template store_state<float, k_evict_state>(desc.rec_state + off1, s1);
     }
+    pdl_trigger();
 }
 
 template <int k_head_dim, class StateT, class OutT, class SnapT, bool k_tiled_heads,
-          bool k_fused_gates>
+          bool k_fused_gates, bool k_evict_state>
 void dispatch_recurrent_kernel(dim3 grid, const Shape& shape, const __nv_bfloat16* q,
                                const __nv_bfloat16* k, const __nv_bfloat16* v, int q_stride,
                                int k_stride, int v_stride, const float* g, const float* beta,
@@ -834,22 +878,23 @@ void dispatch_recurrent_kernel(dim3 grid, const Shape& shape, const __nv_bfloat1
                                const StateT* state_in, StateT* state_out, SnapT* state_snapshots,
                                OutT* out, int tokens, int eff_commit, int eff_snap,
                                cudaStream_t stream) {
+    const bool use_pdl = pdl_device_enabled();
     if (tokens == 1 && state_snapshots == nullptr && eff_commit == 1 && state_in != nullptr &&
         state_out != nullptr) {
-        recurrent_step_m1_kernel<k_head_dim, StateT, OutT, k_tiled_heads, k_fused_gates>
-            <<<grid, k_threads, 0, stream>>>(q, k, v, g, beta, a, b, a_log, dt_bias, a_is_neg_exp,
-                                             state_in, state_out, out, shape.k_heads,
-                                             shape.v_per_k(), shape.rms_eps);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl_launch(
+            recurrent_step_m1_kernel<k_head_dim, StateT, OutT, k_tiled_heads, k_fused_gates,
+                                     k_evict_state>,
+            grid, dim3(k_threads), 0, stream, use_pdl, q, k, v, g, beta, a, b, a_log, dt_bias,
+            a_is_neg_exp, state_in, state_out, out, shape.k_heads, shape.v_per_k(), shape.rms_eps));
         return;
     }
-    recurrent_step_kernel<k_head_dim, StateT, OutT, SnapT, k_tiled_heads, k_fused_gates>
-        <<<grid, k_threads, 0, stream>>>(q, k, v, q_stride, k_stride, v_stride, g, beta, a, b,
-                                         a_log, dt_bias, a_is_neg_exp, gate_stride, state_in,
-                                         state_out, state_snapshots, out, shape.k_heads,
-                                         shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps,
-                                         eff_commit, eff_snap);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(
+        recurrent_step_kernel<k_head_dim, StateT, OutT, SnapT, k_tiled_heads, k_fused_gates,
+                              k_evict_state>,
+        grid, dim3(k_threads), 0, stream, use_pdl, q, k, v, q_stride, k_stride, v_stride, g, beta,
+        a, b, a_log, dt_bias, a_is_neg_exp, gate_stride, state_in, state_out, state_snapshots, out,
+        shape.k_heads, shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit,
+        eff_snap));
 }
 
 template <int k_head_dim, class StateT, class OutT, class SnapT, bool k_fused_gates>
@@ -861,17 +906,15 @@ void dispatch_recurrent_tiled(bool tiled, dim3 grid, const Shape& shape, const _
                               const StateT* state_in, StateT* state_out, SnapT* state_snapshots,
                               OutT* out, int tokens, int eff_commit, int eff_snap,
                               cudaStream_t stream) {
-    if (tiled) {
-        dispatch_recurrent_kernel<k_head_dim, StateT, OutT, SnapT, true, k_fused_gates>(
-            grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-            a_is_neg_exp, gate_stride, state_in, state_out, state_snapshots, out, tokens,
-            eff_commit, eff_snap, stream);
-    } else {
-        dispatch_recurrent_kernel<k_head_dim, StateT, OutT, SnapT, false, k_fused_gates>(
-            grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-            a_is_neg_exp, gate_stride, state_in, state_out, state_snapshots, out, tokens,
-            eff_commit, eff_snap, stream);
-    }
+    for_bools(
+        [&](auto tiled_c, auto evict_c) {
+            dispatch_recurrent_kernel<k_head_dim, StateT, OutT, SnapT, decltype(tiled_c)::value,
+                                      k_fused_gates, decltype(evict_c)::value>(
+                grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
+                a_is_neg_exp, gate_stride, state_in, state_out, state_snapshots, out, tokens,
+                eff_commit, eff_snap, stream);
+        },
+        tiled, !shape.persist_state_l2);
 }
 
 template <class StateT, class OutT, class SnapT, bool k_fused_gates>
@@ -923,10 +966,9 @@ void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* 
                  "gdn::compute_gates: null pointer");
     const int total = tokens * v_heads;
     const int blocks = math::ceil_div(total, k_gate_threads);
-    compute_gates_kernel<<<blocks, k_gate_threads, 0, stream>>>(a, b, a_log, dt_bias, total,
-                                                                v_heads, a_is_neg_exp, g_out,
-                                                                beta_out);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(compute_gates_kernel, dim3(blocks), dim3(k_gate_threads), 0, stream,
+                          pdl_device_enabled(), a, b, a_log, dt_bias, total, v_heads, a_is_neg_exp,
+                          g_out, beta_out));
 }
 
 void recurrent_step(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
@@ -1082,20 +1124,19 @@ bool recurrent_step_fused_norm_gated_q8(
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
                         static_cast<unsigned>(shape.head_dim / k_cta_rows));
-        if (shape.head_map == HeadMap::tiled) {
-            recurrent_step_norm_gated_128_q8_kernel<true><<<grid, k_threads, 0, stream>>>(
-                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
-                gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
-                q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap);
-        } else {
-            recurrent_step_norm_gated_128_q8_kernel<false><<<grid, k_threads, 0, stream>>>(
-                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
-                gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
-                q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        const bool use_pdl = pdl_device_enabled();
+        for_bools(
+            [&](auto tiled_c, auto evict_c) {
+                CUDA_CHECK(pdl_launch(
+                    recurrent_step_norm_gated_128_q8_kernel<decltype(tiled_c)::value,
+                                                            decltype(evict_c)::value>,
+                    grid, dim3(k_threads), 0, stream, use_pdl, q, k, v, q_stride, k_stride,
+                    v_stride, a, b, a_log, dt_bias, a_is_neg_exp, gate_stride, state_in, state_out,
+                    state_snapshots, z, eff_z_stride, norm_w, out, q8_qs,
+                    reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
+                    shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap));
+            },
+            shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
         return true;
     }
 
@@ -1133,14 +1174,18 @@ bool recurrent_step_conv_norm_gated_q8(
     }
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_cta_rows));
-    dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
-        recurrent_step_conv_norm_gated_128_q8_kernel<decltype(tiled_c)::value>
-            <<<grid, k_threads, 0, stream>>>(
-                qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in,
-                state_out, z, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
-                shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps);
-    });
-    CUDA_CHECK(cudaGetLastError());
+    const bool use_pdl = pdl_device_enabled();
+    for_bools(
+        [&](auto tiled_c, auto evict_c) {
+            CUDA_CHECK(pdl_launch(
+                recurrent_step_conv_norm_gated_128_q8_kernel<decltype(tiled_c)::value,
+                                                             decltype(evict_c)::value>,
+                grid, dim3(k_threads), 0, stream, use_pdl, qkv_raw, conv_w, conv_state, a, b,
+                a_log, dt_bias, a_is_neg_exp, state_in, state_out, z, norm_w, out, q8_qs,
+                reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
+                shape.v_per_k(), shape.rms_eps));
+        },
+        shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
     return true;
 }
 
@@ -1167,42 +1212,24 @@ bool recurrent_step_deferred_norm_gated_q8(
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
                         static_cast<unsigned>(shape.head_dim / k_cta_rows));
-        const bool tiled = (shape.head_map == HeadMap::tiled);
-        const bool is_tree = (tree_spec != nullptr);
-        auto launch = [&](auto tiled_c, auto tree_c, auto q8_c) {
-            constexpr bool k_t = decltype(tiled_c)::value;
-            constexpr bool k_tr = decltype(tree_c)::value;
-            constexpr bool k_q8 = decltype(q8_c)::value;
-            auto fn = recurrent_step_deferred_norm_gated_128_kernel<k_t, k_tr, k_q8>;
-            if constexpr (k_tr) {
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-            }
-            fn<<<grid, k_threads, 0, stream>>>(
-                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
-                gate_stride, state_in, z, eff_z_stride, norm_w, out, q8_qs,
-                reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
-                shape.v_per_k(), tokens, shape.rms_eps, tree_spec);
-        };
-        if (tiled) {
-            if (is_tree) {
-                if (emit_q8) launch(std::true_type{}, std::true_type{}, std::true_type{});
-                else launch(std::true_type{}, std::true_type{}, std::false_type{});
-            } else {
-                if (emit_q8) launch(std::true_type{}, std::false_type{}, std::true_type{});
-                else launch(std::true_type{}, std::false_type{}, std::false_type{});
-            }
-        } else {
-            if (is_tree) {
-                if (emit_q8) launch(std::false_type{}, std::true_type{}, std::true_type{});
-                else launch(std::false_type{}, std::true_type{}, std::false_type{});
-            } else {
-                if (emit_q8) launch(std::false_type{}, std::false_type{}, std::true_type{});
-                else launch(std::false_type{}, std::false_type{}, std::false_type{});
-            }
-        }
-        CUDA_CHECK(cudaGetLastError());
+        const bool use_pdl = pdl_device_enabled();
+        for_bools(
+            [&](auto tiled_c, auto tree_c, auto q8_c, auto evict_c) {
+                auto fn = recurrent_step_deferred_norm_gated_128_kernel<
+                    decltype(tiled_c)::value, decltype(tree_c)::value, decltype(q8_c)::value,
+                    decltype(evict_c)::value>;
+                if constexpr (decltype(tree_c)::value) {
+                    set_smem_carveout_once(fn, 100);
+                }
+                CUDA_CHECK(pdl_launch(fn, grid, dim3(k_threads), 0, stream, use_pdl, q, k, v,
+                                      q_stride, k_stride, v_stride, a, b, a_log, dt_bias,
+                                      a_is_neg_exp, gate_stride, state_in, z, eff_z_stride, norm_w,
+                                      out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
+                                      shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
+                                      shape.rms_eps, tree_spec));
+            },
+            shape.head_map == HeadMap::tiled, tree_spec != nullptr, emit_q8,
+            !shape.persist_state_l2);
         return emit_q8;
     }
 
@@ -1232,29 +1259,16 @@ void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_cta_rows),
                     static_cast<unsigned>(num_layers));
-    const bool tiled = (shape.head_map == HeadMap::tiled);
-    if (shape.head_dim == 128) {
-        if (tiled) {
-            commit_rec_all_layers_kernel<128, true><<<grid, k_threads, 0, stream>>>(
-                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
-                commit_dev, linear_count);
-        } else {
-            commit_rec_all_layers_kernel<128, false><<<grid, k_threads, 0, stream>>>(
-                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
-                commit_dev, linear_count);
-        }
-    } else {
-        if (tiled) {
-            commit_rec_all_layers_kernel<64, true><<<grid, k_threads, 0, stream>>>(
-                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
-                commit_dev, linear_count);
-        } else {
-            commit_rec_all_layers_kernel<64, false><<<grid, k_threads, 0, stream>>>(
-                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
-                commit_dev, linear_count);
-        }
-    }
-    CUDA_CHECK(cudaGetLastError());
+    const bool use_pdl = pdl_device_enabled();
+    for_bools(
+        [&](auto hd128_c, auto tiled_c, auto evict_c) {
+            CUDA_CHECK(pdl_launch(
+                commit_rec_all_layers_kernel<decltype(hd128_c)::value ? 128 : 64,
+                                             decltype(tiled_c)::value, decltype(evict_c)::value>,
+                grid, dim3(k_threads), 0, stream, use_pdl, layers_dev, shape.k_heads,
+                shape.v_heads, shape.v_per_k(), shape.rms_eps, commit_dev, linear_count));
+        },
+        shape.head_dim == 128, shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
 }
 
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
