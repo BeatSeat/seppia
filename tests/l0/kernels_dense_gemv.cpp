@@ -2174,6 +2174,109 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    dense::pack_bf16_to_q8_0(nullptr, 0, 32, nullptr, ctx.stream.get());
+
+    for (const auto [rows, cols] :
+         std::initializer_list<std::pair<int, int>>{{1, 32}, {64, 256}, {512, 2048}}) {
+        const std::size_t n = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        const std::size_t n_blk = n / 32u;
+        std::vector<float> vals = randn_bf16(rng, n, 0.5);
+
+        for (int j = 0; j < 32; ++j) vals[static_cast<std::size_t>(j)] = (j & 1) ? -0.0f : 0.0f;
+        if (n_blk >= 2) {
+            for (int j = 0; j < 32; ++j) vals[32u + static_cast<std::size_t>(j)] = 1e-10f;
+        }
+        if (n_blk >= 3) {
+            for (int j = 0; j < 32; ++j) vals[64u + static_cast<std::size_t>(j)] = 0.0f;
+            vals[64u + 13u] = -5.0f;
+        }
+        if (n_blk >= 4) {
+            for (int j = 0; j < 32; ++j) {
+                vals[96u + static_cast<std::size_t>(j)] = (j % 2 == 0 ? 1.0f : -1.0f) * 80.0f;
+            }
+        }
+        if (n_blk >= 5) {
+            for (int j = 0; j < 32; ++j) {
+                vals[128u + static_cast<std::size_t>(j)] = (j & 1) ? -1e12f : 1e12f;
+            }
+        }
+        if (n_blk >= 6) {
+            for (int j = 0; j < 32; ++j) {
+                vals[160u + static_cast<std::size_t>(j)] =
+                    (j % 3 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                 : ((j % 3 == 1) ? std::numeric_limits<float>::infinity()
+                                                 : -std::numeric_limits<float>::infinity());
+            }
+        }
+        const std::vector<uint16_t> in_bf16 = to_bf16(vals);
+        for (std::size_t i = 0; i < n; ++i) vals[i] = bf16_to_f32(in_bf16[i]);
+
+        DeviceArray<uint16_t> d_in(in_bf16);
+        DeviceArray<uint8_t> d_q8(n_blk * sizeof(kq::BlockQ8_0));
+        d_q8.poison(0xFF, ctx.stream.get());
+        dense::pack_bf16_to_q8_0(d_in.get(), rows, cols, d_q8.get(), ctx.stream.get());
+
+        DeviceArray<uint16_t> d_out(n);
+        d_out.poison_nan(ctx.stream.get());
+        const weights::Dense w_q8{d_q8.get(), nullptr, nullptr, nullptr, rows, cols, 0,
+                                  weights::DenseFormat::q8_0};
+        dense::dequant_rows(w_q8, d_out.get(), ctx.stream.get());
+        ctx.sync();
+
+        const std::vector<uint8_t> raw_q8 = d_q8.download();
+        const std::vector<uint16_t> out_bf16 = d_out.download();
+
+        auto read_blk = [&](std::size_t b) {
+            kq::BlockQ8_0 blk{};
+            std::memcpy(&blk, raw_q8.data() + b * sizeof(blk), sizeof(blk));
+            return blk;
+        };
+        auto is_zero_blk = [](const kq::BlockQ8_0& blk) {
+            bool z = (blk.d == 0u);
+            for (int8_t q : blk.qs) z &= (q == 0);
+            return z;
+        };
+        bool edge_ok = is_zero_blk(read_blk(0));
+        if (n_blk >= 2) edge_ok &= is_zero_blk(read_blk(1));
+        if (n_blk >= 5) {
+            const kq::BlockQ8_0 clamp_blk = read_blk(4);
+            edge_ok &= (clamp_blk.d == f32_to_f16(65504.0f));
+            for (int j = 0; j < 32; ++j) edge_ok &= (clamp_blk.qs[j] == ((j & 1) ? -127 : 127));
+        }
+        if (n_blk >= 6) edge_ok &= is_zero_blk(read_blk(5));
+
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        bool finite_ok = true;
+        int cpu_mismatch = 0;
+        float blk_f32[32];
+        for (std::size_t b = 0; b < n_blk; ++b) {
+            const kq::BlockQ8_0 blk = read_blk(b);
+            kq::dequant_block(blk, blk_f32);
+            const bool measure_l2 = (b != 4u && b != 5u);
+            for (int j = 0; j < 32; ++j) {
+                const std::size_t idx = b * 32u + static_cast<std::size_t>(j);
+                const float got = bf16_to_f32(out_bf16[idx]);
+                if (!std::isfinite(got)) finite_ok = false;
+                if (out_bf16[idx] != f32_to_bf16(blk_f32[j])) ++cpu_mismatch;
+                if (measure_l2) {
+                    const double d = static_cast<double>(got) - static_cast<double>(vals[idx]);
+                    err2 += d * d;
+                    ref2 += static_cast<double>(vals[idx]) * static_cast<double>(vals[idx]);
+                }
+            }
+        }
+        const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+        const bool case_ok = edge_ok && finite_ok && (cpu_mismatch == 0) && (rel_l2 < 0.005);
+        std::printf("%s pack_bf16_to_q8_0 [%d,%d]: rel_l2=%.6f edge_ok=%d cpu_mismatch=%d\n",
+                    case_ok ? "PASS" : "FAIL", rows, cols, rel_l2, edge_ok ? 1 : 0, cpu_mismatch);
+        ok &= case_ok;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2334,6 +2437,7 @@ int main() {
         }
 
         ok &= test_s8tc_16x32(ctx, rng);
+        ok &= test_pack_bf16_to_q8_0(ctx, rng);
 
         Rng extra_rng(20261202);
         for (int sms : {82, 128, 188}) {
