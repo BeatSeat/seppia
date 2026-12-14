@@ -1032,28 +1032,28 @@ dequant_ple_f32_kernel(const float* __restrict__ src, int elems, __nv_bfloat16* 
 
 template <weights::Storage k_fmt>
 __device__ __forceinline__ constexpr int ple_block_bytes() {
-    static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1);
-    return k_fmt == weights::Storage::q4_1 ? 20 : 18;
+    static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1 ||
+                  k_fmt == weights::Storage::q8_0);
+    if constexpr (k_fmt == weights::Storage::q8_0) return 34;
+    if constexpr (k_fmt == weights::Storage::q4_1) return 20;
+    return 18;
 }
 
 template <weights::Storage k_fmt>
-__device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int q_idx,
-                                                          bool hi_nib) {
-    const uint16_t d_bits =
-        static_cast<uint16_t>(static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8));
-    const float d = kernels::quant_f16_to_f32(d_bits);
-    if constexpr (k_fmt == weights::Storage::q4_1) {
-        const uint16_t m_bits = static_cast<uint16_t>(static_cast<uint16_t>(bp[2]) |
-                                                      (static_cast<uint16_t>(bp[3]) << 8));
-        const float m = kernels::quant_f16_to_f32(m_bits);
-        const uint8_t qb = bp[4 + q_idx];
+__device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int off) {
+    const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
+    if constexpr (k_fmt == weights::Storage::q8_0) {
+        return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
+    } else if constexpr (k_fmt == weights::Storage::q4_1) {
+        const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
+        const uint8_t qb = bp[4 + (off & 15)];
         const uint8_t nib =
-            hi_nib ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
         return __float2bfloat16_rn(static_cast<float>(nib) * d + m);
     } else {
-        const uint8_t qb = bp[2 + q_idx];
+        const uint8_t qb = bp[2 + (off & 15)];
         const uint8_t nib =
-            hi_nib ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
         return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
     }
 }
@@ -1066,7 +1066,7 @@ dequant_ple_q4_1_kernel(const uint8_t* __restrict__ src, int elems,
     const int blk = idx >> 5;
     const int off = idx & 31;
     const uint8_t* bp = src + static_cast<std::size_t>(blk) * std::size_t{20};
-    dst[idx] = ple_dequant_elem<weights::Storage::q4_1>(bp, off & 15, off >= 16);
+    dst[idx] = ple_dequant_elem<weights::Storage::q4_1>(bp, off);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -1807,18 +1807,17 @@ ple_uva_gather_dequant_hd128_kernel(const uint8_t* __restrict__ table_dev, PleDe
 
     const auto* src_u32 =
         reinterpret_cast<const uint32_t*>(table_dev + row_id * static_cast<std::size_t>(k_row_bytes));
-    if (lane < k_row_u32) {
-        smem_rows[warp][lane] = src_u32[lane];
+#pragma unroll
+    for (int i = lane; i < k_row_u32; i += 32) {
+        smem_rows[warp][i] = src_u32[i];
     }
     __syncwarp();
 
     const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
     __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
-    const int q_idx = lane & 15;
-    const bool hi_nib = lane >= 16;
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk) {
-        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, q_idx, hi_nib);
+        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, lane);
     }
     seppia::kernels::pdl_trigger();
 }
@@ -1857,15 +1856,14 @@ ple_uva_gather_dequant_generic_kernel(const uint8_t* __restrict__ table_dev, Ple
     const uint8_t* src_row = table_dev + row_id * row_bytes;
     __nv_bfloat16* dst =
         out_bf16 + static_cast<std::size_t>(row_linear) * static_cast<std::size_t>(params.head_dim);
-    const int q_idx = lane & 15;
-    const bool hi_nib = lane >= 16;
 
     for (int blk = 0; blk < n_blocks; ++blk) {
-        if (lane < k_block_bytes) {
-            smem_blk[warp][lane] = src_row[blk * k_block_bytes + lane];
+#pragma unroll
+        for (int i = lane; i < k_block_bytes; i += 32) {
+            smem_blk[warp][i] = src_row[static_cast<std::size_t>(blk) * k_block_bytes + i];
         }
         __syncwarp();
-        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], q_idx, hi_nib);
+        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane);
         __syncwarp();
     }
 }
@@ -1904,16 +1902,24 @@ void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
                      (params.head_dim % 32) == 0,
                  "qwen4::ple_uva_gather_dequant: invalid PleDeviceParams");
     const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
-    if (storage == weights::Storage::iq4_nl) {
-        launch_ple_uva_gather_dequant<weights::Storage::iq4_nl>(
-            table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-            stream);
-    } else if (storage == weights::Storage::q4_1) {
-        launch_ple_uva_gather_dequant<weights::Storage::q4_1>(
-            table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-            stream);
-    } else {
-        SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant: unsupported PLE storage");
+    switch (storage) {
+        case weights::Storage::iq4_nl:
+            launch_ple_uva_gather_dequant<weights::Storage::iq4_nl>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
+                stream);
+            break;
+        case weights::Storage::q4_1:
+            launch_ple_uva_gather_dequant<weights::Storage::q4_1>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
+                stream);
+            break;
+        case weights::Storage::q8_0:
+            launch_ple_uva_gather_dequant<weights::Storage::q8_0>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
+                stream);
+            break;
+        default:
+            SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant: unsupported PLE storage");
     }
 }
 

@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -696,7 +697,8 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     pp.total_rows = off;
 
     const std::size_t row_bytes = q4::storage_row_bytes(storage, head_dim);
-    const std::size_t blk_bytes = storage == weights::Storage::q4_1 ? 20u : 18u;
+    const std::size_t blk_bytes =
+        storage == weights::Storage::q8_0 ? 34u : (storage == weights::Storage::q4_1 ? 20u : 18u);
     const int n_blocks = head_dim / 32;
     std::vector<uint8_t> table(static_cast<std::size_t>(pp.total_rows) * row_bytes);
     for (uint64_t r = 0; r < pp.total_rows; ++r) {
@@ -707,6 +709,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             bp[0] = static_cast<uint8_t>(d_f16 & 0xFFu);
             bp[1] = static_cast<uint8_t>(d_f16 >> 8);
             std::size_t qs_off = 2;
+            int qs_bytes = 16;
             if (storage == weights::Storage::q4_1) {
                 const uint16_t m_f16 =
                     static_cast<uint16_t>(((rng.next() & 1u) ? 0xB400u : 0x3400u) +
@@ -714,8 +717,10 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 bp[2] = static_cast<uint8_t>(m_f16 & 0xFFu);
                 bp[3] = static_cast<uint8_t>(m_f16 >> 8);
                 qs_off = 4;
+            } else if (storage == weights::Storage::q8_0) {
+                qs_bytes = 32;
             }
-            for (int q = 0; q < 16; ++q) {
+            for (int q = 0; q < qs_bytes; ++q) {
                 bp[qs_off + static_cast<std::size_t>(q)] = static_cast<uint8_t>(rng.next() & 0xFFu);
             }
         }
@@ -779,7 +784,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                                                                       ref);
     }
 
-    if (storage == weights::Storage::q4_1 && head_dim == 128 && tokens == 8) {
+    if (head_dim == 128 && tokens == 8) {
         std::string pin_err;
         if (auto uva_pin = cuda::try_pin(table.size() + 2, 0, &pin_err); uva_pin.has_value()) {
             if (void* uva_dev = uva_pin->device_ptr(&pin_err); uva_dev != nullptr) {
@@ -789,8 +794,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                                             tokens, reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
-                ok &= OracleCheck{"ple_uva_pinned_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_uva_out),
-                                                                          ref);
+                ok &= OracleCheck{"ple_uva_pinned", 2e-2, 1e-2, 0.0}(bf16_download(d_uva_out), ref);
 
                 std::memcpy(uva_pin->data() + 2, table.data(), table.size());
                 q4k::ple_uva_gather_dequant(storage, static_cast<const uint8_t*>(uva_dev) + 2, dp,
@@ -798,7 +802,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                                             reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
-                ok &= OracleCheck{"ple_uva_pinned_unaligned_q4_1", 2e-2, 1e-2, 0.0}(
+                ok &= OracleCheck{"ple_uva_pinned_unaligned", 2e-2, 1e-2, 0.0}(
                     bf16_download(d_uva_out), ref);
             }
         }
@@ -854,7 +858,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                                     reinterpret_cast<__nv_bfloat16*>(d_tree_out.get()),
                                     ctx.stream.get());
         ctx.sync();
-        ok &= OracleCheck{"ple_uva_tree_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_tree_out), tree_ref);
+        ok &= OracleCheck{"ple_uva_tree", 2e-2, 1e-2, 0.0}(bf16_download(d_tree_out), tree_ref);
     }
     return ok;
 }
@@ -947,7 +951,12 @@ int main() {
             ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, true, false, true, false);
         }
-        for (weights::Storage st : {weights::Storage::iq4_nl, weights::Storage::q4_1}) {
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::iq4_nl));
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::q4_1));
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));
+        static_assert(!q4k::supports_ple_uva_storage(weights::Storage::bf16));
+        for (weights::Storage st :
+             {weights::Storage::iq4_nl, weights::Storage::q4_1, weights::Storage::q8_0}) {
             for (int hd : {128, 64}) {
                 for (int m : {1, 8}) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);
