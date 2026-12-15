@@ -249,9 +249,9 @@ void test_validation_and_resolve() {
         auto_5090.preset = gpu::Preset::auto_pick;
         const ResolvedOptions res = resolve_options(auto_5090, f5090);
         SEPPIA_TEST_CHECK(res.profile.has_vision);
-        SEPPIA_TEST_CHECK(res.profile.precision.dense == weights::DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(res.profile.precision.dense == weights::DenseFormat::int8);
         SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::fp8);
-        SEPPIA_TEST_CHECK(res.weight_policy.wproj[0] == weights::DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(res.weight_policy.wproj[0] == weights::DenseFormat::int8);
     }
 }
 

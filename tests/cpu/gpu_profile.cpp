@@ -116,10 +116,10 @@ int main() {
     {
         const Profile p = pick(f5090, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::tested);
-        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::int8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::fixed, 262144}));
-        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 3072);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
         SEPPIA_TEST_CHECK(p.has_vision);
@@ -207,7 +207,7 @@ int main() {
         rtx_pro_6000.has_graph_conditionals = true;
         rtx_pro_6000.has_block_scaled_mma = true;
         const Profile p = pick(rtx_pro_6000, Preset::auto_pick);
-        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);

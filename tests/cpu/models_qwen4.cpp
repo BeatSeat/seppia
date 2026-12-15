@@ -12,12 +12,16 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -234,33 +238,35 @@ void test_memory_math_and_profiles() {
     SEPPIA_TEST_EQ(fitted_4090, 131072);
 }
 
-void test_ple_host_table_gather_and_pretouch() {
-    const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
-    const seppia::test::TempDir tmp("seppia_ple_test");
-    const std::filesystem::path st_path = tmp.child("model.safetensors");
-
-    constexpr int k_rows = 32;
-    constexpr int k_cols = 128;
-    const std::size_t data_bytes = static_cast<std::size_t>(k_rows) * k_cols * sizeof(uint16_t);
+std::size_t write_bf16_ple_safetensors(const std::filesystem::path& path, int rows, int cols) {
+    const std::size_t data_bytes = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
     const std::string header =
         "{\"model.layers.1.ple.ple_embedding.ngram_embedding.weight\":"
-        "{\"dtype\":\"BF16\",\"shape\":[32,128],\"data_offsets\":[0," +
+        "{\"dtype\":\"BF16\",\"shape\":[" +
+        std::to_string(rows) + "," + std::to_string(cols) + "],\"data_offsets\":[0," +
         std::to_string(data_bytes) + "]}}";
     const uint64_t hlen = static_cast<uint64_t>(header.size());
-    std::vector<uint16_t> raw(static_cast<std::size_t>(k_rows) * k_cols);
-    for (int r = 0; r < k_rows; ++r) {
-        for (int c = 0; c < k_cols; ++c) {
-            raw[static_cast<std::size_t>(r) * k_cols + c] =
+    std::vector<uint16_t> raw(static_cast<std::size_t>(rows) * cols);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            raw[static_cast<std::size_t>(r) * cols + c] =
                 static_cast<uint16_t>((r << 8) | (c & 0xFF));
         }
     }
-    {
-        std::ofstream out(st_path, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
-        out.write(header.data(), static_cast<std::streamsize>(header.size()));
-        out.write(reinterpret_cast<const char*>(raw.data()),
-                  static_cast<std::streamsize>(data_bytes));
-    }
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(data_bytes));
+    return data_bytes;
+}
+
+void test_ple_host_table_gather_and_pretouch() {
+    const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
+    const seppia::test::TempDir tmp("seppia_ple_test");
+    constexpr int k_rows = 32;
+    constexpr int k_cols = 128;
+    const std::size_t data_bytes =
+        write_bf16_ple_safetensors(tmp.child("model.safetensors"), k_rows, k_cols);
 
     const checkpoint::Bundle bundle(tmp.path());
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
@@ -892,6 +898,137 @@ void test_ple_fp8_sharded_and_planes() {
     }
 }
 
+void test_ple_prefetch_worker_lifecycle() {
+    const seppia::test::TempDir tmp("seppia_ple_prefetch_worker");
+    constexpr int k_rows = 64;
+    constexpr int k_cols = 128;
+    constexpr int k_batch_rows = 16;
+    const std::size_t row_bytes = static_cast<std::size_t>(k_cols) * sizeof(uint16_t);
+    write_bf16_ple_safetensors(tmp.child("model.safetensors"), k_rows, k_cols);
+
+    const checkpoint::Bundle bundle(tmp.path());
+    q4::PleHostTable tbl;
+    SEPPIA_TEST_CHECK(
+        tbl.load_from_bundle(q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b()), bundle,
+                             false));
+
+    std::array<std::vector<std::byte>, 2> host_slots = {
+        std::vector<std::byte>(k_batch_rows * row_bytes),
+        std::vector<std::byte>(k_batch_rows * row_bytes),
+    };
+    std::array<std::vector<std::byte>, 2> dev_slots = {
+        std::vector<std::byte>(k_batch_rows * row_bytes),
+        std::vector<std::byte>(k_batch_rows * row_bytes),
+    };
+
+    {
+        q4::PlePrefetchWorker worker;
+        auto submit_chunk = [&](int slot, int chunk_idx) {
+            std::vector<int32_t> ids(k_batch_rows);
+            for (int i = 0; i < k_batch_rows; ++i) {
+                ids[static_cast<std::size_t>(i)] = (chunk_idx * 7 + i * 3) % k_rows;
+            }
+            const auto s = static_cast<std::size_t>(slot);
+            q4::PlePrefetchJob job{slot, &tbl, ids, host_slots[s].data(),
+                                   [&host_slots, s] {
+                                       std::fill(host_slots[s].begin(), host_slots[s].end(),
+                                                 std::byte{0xAA});
+                                   },
+                                   [&host_slots, &dev_slots, s] {
+                                       std::memcpy(dev_slots[s].data(), host_slots[s].data(),
+                                                   host_slots[s].size());
+                                   }};
+            worker.submit(std::move(job));
+            return ids;
+        };
+
+        std::array<std::vector<int32_t>, 2> expected_ids;
+        expected_ids[0] = submit_chunk(0, 0);
+        for (int chunk = 0; chunk < 16; ++chunk) {
+            const int cur = chunk & 1;
+            worker.wait_slot(cur);
+            if (chunk + 1 < 16) {
+                expected_ids[static_cast<std::size_t>(cur ^ 1)] = submit_chunk(cur ^ 1, chunk + 1);
+            }
+            const auto* got =
+                reinterpret_cast<const uint16_t*>(dev_slots[static_cast<std::size_t>(cur)].data());
+            const auto& ids = expected_ids[static_cast<std::size_t>(cur)];
+            for (int i = 0; i < k_batch_rows; ++i) {
+                for (int c = 0; c < k_cols; ++c) {
+                    SEPPIA_TEST_EQ(
+                        got[static_cast<std::size_t>(i) * k_cols + c],
+                        static_cast<uint16_t>((ids[static_cast<std::size_t>(i)] << 8) | (c & 0xFF)));
+                }
+            }
+        }
+        worker.drain();
+
+        auto run_cancel_case = [&](bool noexcept_cancel) {
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool slot0_entered = false;
+            bool release_slot0 = false;
+            std::atomic<int> slot1_ran{0};
+
+            worker.submit(q4::PlePrefetchJob{
+                0, &tbl, {1, 2, 3}, host_slots[0].data(),
+                [&] {
+                    std::unique_lock<std::mutex> lk(gate_mu);
+                    slot0_entered = true;
+                    gate_cv.notify_all();
+                    gate_cv.wait(lk, [&] { return release_slot0; });
+                },
+                {}});
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&] { return slot0_entered; });
+            }
+
+            std::shared_ptr<void> unblock_on_drop(nullptr, [&](void*) {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release_slot0 = true;
+                gate_cv.notify_all();
+            });
+            worker.submit(q4::PlePrefetchJob{
+                1, &tbl, {4, 5, 6}, host_slots[1].data(), {},
+                [&, guard = std::move(unblock_on_drop)] {
+                    (void)guard;
+                    slot1_ran.fetch_add(1, std::memory_order_relaxed);
+                }});
+            if (noexcept_cancel) {
+                worker.cancel_noexcept();
+            } else {
+                worker.cancel_pending();
+            }
+            SEPPIA_TEST_EQ(slot1_ran.load(std::memory_order_acquire), 0);
+        };
+        run_cancel_case(false);
+        run_cancel_case(true);
+
+        worker.submit(q4::PlePrefetchJob{0, &tbl, {k_rows + 5}, host_slots[0].data(), {}, {}});
+        SEPPIA_TEST_THROWS(worker.wait_slot(0), std::exception);
+
+        worker.submit(q4::PlePrefetchJob{
+            1, &tbl, {0}, host_slots[1].data(), {},
+            [] { throw std::runtime_error("synthetic dma error"); }});
+        SEPPIA_TEST_THROWS(worker.drain(), std::runtime_error);
+
+        const auto ok_ids = submit_chunk(0, 3);
+        worker.wait_slot(0);
+        SEPPIA_TEST_EQ(reinterpret_cast<const uint16_t*>(dev_slots[0].data())[0],
+                       static_cast<uint16_t>(ok_ids[0] << 8));
+        SEPPIA_TEST_THROWS(worker.wait_slot(2), std::exception);
+    }
+
+    for (int iter = 0; iter < 32; ++iter) {
+        q4::PlePrefetchWorker ephemeral;
+        const int s = iter & 1;
+        ephemeral.submit(q4::PlePrefetchJob{
+            s, &tbl, {iter % k_rows, (iter + 1) % k_rows},
+            host_slots[static_cast<std::size_t>(s)].data(), {}, {}});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -903,6 +1040,7 @@ int main() {
         test_ple_direct_io_parity();
         test_ple_direct_cache_dedup_collision_and_concurrency();
         test_ple_fp8_sharded_and_planes();
+        test_ple_prefetch_worker_lifecycle();
         test_memory_math_and_profiles();
         test_mtp_window();
     });
