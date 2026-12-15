@@ -5,6 +5,7 @@
 #include "seppia/weights.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -48,7 +49,9 @@ struct Settings {
     int max_tokens = 7;
     bool max_tokens_explicit = false;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
-    bool host_codebooks = true;
+    std::optional<bool> host_codebooks;
+    bool has_dflash2_suffix = true;
+    std::size_t vram_reserve_bytes = 0;
 };
 
 struct Proposal {
