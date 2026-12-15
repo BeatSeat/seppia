@@ -982,7 +982,7 @@ __device__ __forceinline__ bool eval_refine3_row(const float4& m3, float d3, flo
 }
 
 template <int H>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
                            int rows, ScratchHeader* __restrict__ hdr, float* __restrict__ est_buf) {
     constexpr int k_htiles = H / 256;

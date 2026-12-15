@@ -1193,7 +1193,7 @@ __global__ void __launch_bounds__(k_mix_t_dec) mix_pair_kernel(MixKernelArgs a, 
 }
 
 template <int Cl, int M, l2::Evict Evict>
-__global__ void __launch_bounds__(k_l2_nt, 2)
+__global__ void __launch_bounds__(k_l2_nt, (Cl == 32 && M == 8) ? 1 : 2)
 router_fast_kernel(RouterL2Args rt, uint32_t* __restrict__ cnt_rt) {
     constexpr int k_rpc = k_experts / Cl;
     static_assert(k_rpc * Cl == k_experts && (k_rpc == 1 || k_rpc == 2 || k_rpc == 4));
@@ -1287,7 +1287,7 @@ mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict_
 }
 
 template <int Ns, int Cl, int M, bool HasCopies, l2::Evict Evict>
-__global__ void __launch_bounds__(k_l2_nt, 2)
+__global__ void __launch_bounds__(k_l2_nt, (Cl == 32 && M == 8) ? 1 : 2)
 mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
     __shared__ union {
@@ -1370,7 +1370,7 @@ mix_pair_gates_kernel(MixKernelArgs ma, MixKernelArgs mb, gate::Args ga,
 }
 
 template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::DenseFormat Fmt>
-__global__ void __launch_bounds__(k_l2_nt, (M <= 2) ? 2 : 1)
+__global__ void __launch_bounds__(k_l2_nt, (M <= 2 && !HasCopies) ? 2 : 1)
 mix_gate_router_kernel(MixKernelArgs ma, gate::Args ga, RouterL2Args rt,
                        __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
     __shared__ union {

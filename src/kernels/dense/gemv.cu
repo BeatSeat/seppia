@@ -676,7 +676,7 @@ gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ 
 }
 
 template <weights::DenseFormat Fmt, int K, int U, l2::Evict Evict>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                  const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ row_map,
                  int valid_rows, int m, int top_k, uint32_t zero_opaque,
@@ -1311,7 +1311,7 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
 }
 
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
-__global__ void __launch_bounds__(256, (M <= 3 ? 4 : (M <= 5 ? 3 : 2)))
+__global__ void __launch_bounds__(256, ((M <= 2 || (M == 3 && Fmt != weights::DenseFormat::q8_0)) ? 4 : (M <= 5 ? 3 : 2)))
 gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
                         const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
                         uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {

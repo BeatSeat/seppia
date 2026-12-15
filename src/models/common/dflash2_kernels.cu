@@ -309,7 +309,7 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
 }
 
 template <int SplitK, bool AddToOut>
-__global__ void __launch_bounds__(SplitK * 32)
+__global__ void __launch_bounds__(SplitK * 32, SplitK == 4 ? 8 : 1)
 int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                       const uint32_t* __restrict__ qwords,
                       const uint16_t* __restrict__ scales_f16, int rows, int cols,
@@ -639,7 +639,7 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
 }
 
 template <int M, seppia::kernels::l2::Evict Evict>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128, M == 7 ? 7 : 8)
 q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
                     int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
                     const float* __restrict__ q8_d, float* __restrict__ stage_vals,
