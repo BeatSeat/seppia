@@ -1,4 +1,6 @@
+#include "core/checkpoint.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "models/common/registry.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
@@ -132,6 +134,82 @@ void test_detect_gguf() {
     SEPPIA_TEST_EQ(ink.config.gate_rank, 64);
 }
 
+void test_resolve_model_path() {
+    test::TempDir tmp("seppia_test_resolve_model");
+
+    const auto expect_err = [](auto&& fn, std::initializer_list<std::string_view> must_have,
+                               std::string_view must_not_have = {}) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::runtime_error& e) {
+            const std::string_view msg(e.what());
+            for (const std::string_view s : must_have) {
+                SEPPIA_TEST_CHECK(msg.find(s) != std::string_view::npos);
+            }
+            if (!must_not_have.empty()) {
+                SEPPIA_TEST_CHECK(msg.find(must_not_have) == std::string_view::npos);
+            }
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    };
+
+    const auto missing = tmp.child("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    expect_err([&] { (void)checkpoint::resolve_model_path(missing); }, {"does not exist"}, "tokenizer.json");
+    expect_err([&] { (void)models::detect_model(missing); }, {"does not exist"}, "tokenizer.json");
+    expect_err([&] { (void)models::load_chat_format(missing); }, {"does not exist"}, "tokenizer.json");
+    expect_err([&] { (void)text::Tokenizer::load(missing); }, {"does not exist"}, "tokenizer.json");
+    expect_err([&] { (void)checkpoint::Bundle(missing); }, {"does not exist"}, "tokenizer.json");
+
+    const auto split_dir = tmp.child("split_gguf");
+    std::filesystem::create_directories(split_dir);
+    const auto shard1 = split_dir / os::path_from_utf8("caf\xc3\xa9-00001-of-00002.gguf");
+    const auto shard2 = split_dir / os::path_from_utf8("caf\xc3\xa9-00002-of-00002.gguf");
+    write_synthetic_gguf(shard1, "qwen3");
+    write_synthetic_gguf(shard2, "qwen3");
+    write_synthetic_gguf(split_dir / "mmproj-BF16.gguf", "qwen3");
+    write_synthetic_gguf(split_dir / "dspark-q8_0.gguf", "qwen3");
+    write_synthetic_gguf(split_dir / "ple-bf16.gguf", "qwen3");
+
+    SEPPIA_TEST_EQ(checkpoint::resolve_model_path(shard1), shard1);
+    SEPPIA_TEST_EQ(checkpoint::resolve_model_path(split_dir), shard1);
+    SEPPIA_TEST_EQ(models::detect_model(split_dir).family, models::ArchFamily::qwen3);
+    SEPPIA_TEST_EQ(checkpoint::Bundle(split_dir).gguf_files().size(), std::size_t{2});
+
+    const auto hf_root = tmp.child("hf_nested");
+    const auto hf_sub = hf_root / "UD-IQ4_XS";
+    const auto hf_hidden = hf_root / ".cache";
+    std::filesystem::create_directories(hf_sub);
+    std::filesystem::create_directories(hf_hidden);
+    const auto nested1 = hf_sub / "Qwen4-UD-IQ4_XS-00001-of-00002.gguf";
+    const auto nested2 = hf_sub / "Qwen4-UD-IQ4_XS-00002-of-00002.gguf";
+    write_synthetic_gguf(nested1, "inkling2_loop");
+    write_synthetic_gguf(nested2, "inkling2_loop");
+    write_synthetic_gguf(hf_hidden / "ignored.gguf", "qwen3");
+    SEPPIA_TEST_EQ(checkpoint::resolve_model_path(hf_root), nested1);
+    SEPPIA_TEST_EQ(models::detect_model(hf_root).family, models::ArchFamily::inkling2);
+
+    const auto ambig_dir = tmp.child("ambig");
+    std::filesystem::create_directories(ambig_dir);
+    write_synthetic_gguf(ambig_dir / "a.gguf", "qwen3");
+    write_synthetic_gguf(ambig_dir / "b.gguf", "qwen3");
+    expect_err([&] { (void)checkpoint::resolve_model_path(ambig_dir); }, {"ambiguous", "a.gguf", "b.gguf"});
+
+    const auto ambig_nested = tmp.child("ambig_nested");
+    std::filesystem::create_directories(ambig_nested / "Q4");
+    std::filesystem::create_directories(ambig_nested / "Q8");
+    write_synthetic_gguf(ambig_nested / "Q4" / "m-q4.gguf", "qwen3");
+    write_synthetic_gguf(ambig_nested / "Q8" / "m-q8.gguf", "qwen3");
+    expect_err([&] { (void)checkpoint::resolve_model_path(ambig_nested); },
+               {"ambiguous", "m-q4.gguf", "m-q8.gguf"});
+
+    const auto sf_dir = tmp.child("safetensors_dir");
+    test::write_text_file(sf_dir / "config.json", R"({"model_type":"qwen3"})");
+    write_synthetic_gguf(sf_dir / "mmproj-BF16.gguf", "qwen3");
+    SEPPIA_TEST_EQ(checkpoint::resolve_model_path(sf_dir), sf_dir);
+}
+
 void test_log_ring_buffer() {
     log::clear_recent();
     for (int i = 0; i < 250; ++i) {
@@ -190,6 +268,7 @@ int main() {
         test_classify_arch();
         test_detect_config_json();
         test_detect_gguf();
+        test_resolve_model_path();
         test_family_table_and_chat_format();
         test_log_ring_buffer();
     });
