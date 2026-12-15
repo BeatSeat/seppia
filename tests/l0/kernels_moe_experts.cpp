@@ -2123,7 +2123,8 @@ void run_moe_bench(const GpuContext& ctx) {
     };
 
     auto bench_pair = [&](const char* tag, const moe::Shape& sh, weights::ExpertFormat f_up,
-                          weights::ExpertFormat f_dn, weights::GateUpLayout layout, int u8) {
+                          weights::ExpertFormat f_dn, weights::GateUpLayout layout, int u8,
+                          bool s8tc = false) {
         auto row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
             if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 2;
             if (fmt == weights::ExpertFormat::mxfp8 || fmt == weights::ExpertFormat::fp8_block) {
@@ -2199,6 +2200,8 @@ void run_moe_bench(const GpuContext& ctx) {
             ex.w2_factor = w2_f_pool[static_cast<std::size_t>(c)] ? w2_f_pool[static_cast<std::size_t>(c)]->get() : nullptr;
             ex.w13_format = f_up;
             ex.w2_format = f_dn;
+            ex.w13_layout = s8tc ? weights::ExpertLayout::s8tc_16x256 : weights::ExpertLayout::row_major;
+            ex.w2_layout = s8tc ? weights::ExpertLayout::s8tc_16x256 : weights::ExpertLayout::row_major;
             ex.gate_up = layout;
             ex_pool.push_back(ex);
         }
@@ -2222,7 +2225,8 @@ void run_moe_bench(const GpuContext& ctx) {
             CUDA_CHECK(cudaMemsetAsync(dx.get(), 0x3c, dx.bytes(), ctx.stream.get()));
             CUDA_CHECK(cudaMemsetAsync(dact.get(), 0x3c, dact.bytes(), ctx.stream.get()));
 
-            const auto wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, ctx.paths), m, 0, sh);
+            const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+            const auto wb = moe::workspace_bytes(pol, m, 0, sh);
             DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
             DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
             moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
@@ -2234,8 +2238,8 @@ void run_moe_bench(const GpuContext& ctx) {
                        const int c = slot / sets_per_copy;
                        const int s = slot % sets_per_copy;
                        moe::up(dx.get(), m, didx_pool[static_cast<std::size_t>(s)].get(),
-                               ex_pool[static_cast<std::size_t>(c)], dact.get(),
-                               nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), sh);
+                               ex_pool[static_cast<std::size_t>(c)], dact.get(), pol,
+                               ctx.stream.get(), sh, nullptr, &mws);
                    });
 
             std::snprintf(label, sizeof(label), "%s down M=%d (u=%d)", tag, m, u);
@@ -2245,12 +2249,42 @@ void run_moe_bench(const GpuContext& ctx) {
                        const int s = slot % sets_per_copy;
                        moe::down(dact.get(), m, didx_pool[static_cast<std::size_t>(s)].get(),
                                  dwts.get(), ex_pool[static_cast<std::size_t>(c)], nullptr, nullptr,
-                                 dout.get(), nullptr, mws, nn::moe_policy(ctx.facts, ctx.paths),
-                                 ctx.stream.get(), sh);
+                                 dout.get(), nullptr, mws, pol, ctx.stream.get(), sh);
                    });
+
+            if (s8tc && m > 1 && moe::supports_fused_s8tc_decode(ex_pool[0], m, sh)) {
+                DeviceArray<int32_t> dx_qs(static_cast<std::size_t>(m) * (sh.hidden / 32) * 8u);
+                DeviceArray<float> dx_ds(static_cast<std::size_t>(m) * (sh.hidden / 32) * 2u);
+                CUDA_CHECK(cudaMemsetAsync(dx_qs.get(), 0x11, dx_qs.bytes(), ctx.stream.get()));
+                CUDA_CHECK(cudaMemsetAsync(dx_ds.get(), 0x3c, dx_ds.bytes(), ctx.stream.get()));
+                const std::size_t pair_bytes = static_cast<std::size_t>(u) * (e_up_code + e_dn_code);
+                std::snprintf(label, sizeof(label), "%s fused M=%d (u=%d)", tag, m, u);
+                report(label, pair_bytes, total_slots, [&](int slot) {
+                    moe::up_down_s8tc(
+                        dx.get(), m, didx_pool[static_cast<std::size_t>(slot % sets_per_copy)].get(),
+                        dwts.get(), ex_pool[static_cast<std::size_t>(slot / sets_per_copy)], nullptr,
+                        nullptr, dout.get(), nullptr, nullptr, mws, pol, ctx.stream.get(), sh);
+                });
+                std::snprintf(label, sizeof(label), "%s slots M=%d (u=%d)", tag, m, u);
+                report(label, pair_bytes, total_slots, [&](int slot) {
+                    (void)moe::up_down_s8tc_slots(
+                        dx.get(), m, didx_pool[static_cast<std::size_t>(slot % sets_per_copy)].get(),
+                        dwts.get(), ex_pool[static_cast<std::size_t>(slot / sets_per_copy)], mws, pol,
+                        ctx.stream.get(), sh, nullptr, dx_qs.get(), dx_ds.get());
+                });
+            }
         }
     };
 
+    bench_pair("Q4 S8TC u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()),
+               weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k,
+               weights::GateUpLayout::split, 38, true);
+    bench_pair("Q4 S8TC", nn::moe_shape(ModelConfig::qwen4_35b_a3b()),
+               weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k,
+               weights::GateUpLayout::split, 54, true);
+    bench_pair("Qwen4 NVFP4 u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()),
+               weights::ExpertFormat::nvfp4, weights::ExpertFormat::nvfp4,
+               weights::GateUpLayout::interleaved, 38);
     bench_pair("Qwen4 FP8_BLK u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::fp8_block,
                weights::ExpertFormat::fp8_block, weights::GateUpLayout::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
@@ -3028,7 +3062,7 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
             DeviceArray<float> dout(static_cast<std::size_t>(m) * sh.hidden);
             DeviceArray<float> dcs(conv_st0);
             DeviceArray<float> dhist(static_cast<std::size_t>(m) * sh.hidden);
-            moe::up(dx.get(), m, didx.get(), ex, dact.get(), pol, stream, sh);
+            moe::up(dx.get(), m, didx.get(), ex, dact.get(), pol, stream, sh, nullptr, &ws);
             const float* cw_p = with_conv ? dcw.get() : nullptr;
             float* cs_p = with_conv ? dcs.get() : nullptr;
             float* hi_p = with_conv ? dhist.get() : nullptr;
@@ -3192,6 +3226,165 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     compare_prefill(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_iq, q4_w2_iq_p,
                     weights::GateUpLayout::interleaved, 19, true);
 
+    auto verify_fused_s8tc = [&](const moe::Shape& sh, const ExpertMatrix& w13,
+                                 const DeviceArray<uint8_t>& w13_p, const ExpertMatrix& w2,
+                                 const DeviceArray<uint8_t>& w2_p, weights::GateUpLayout gate_up,
+                                 int m, bool with_conv, bool with_tree, bool with_delta,
+                                 bool test_graph) {
+        const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * sh.hidden, 1.0);
+        const std::vector<int32_t> idx = make_routing(rng, m, sh.top_k, k_e_alloc);
+        std::vector<float> wts(static_cast<std::size_t>(m) * sh.top_k);
+        for (float& w : wts) w = static_cast<float>(rng.uniform(0.05, 0.25));
+        std::vector<float> conv_w(static_cast<std::size_t>(sh.hidden) * 4u, 0.0f);
+        std::vector<float> conv_st0(static_cast<std::size_t>(sh.hidden) * 3u, 0.0f);
+        if (with_conv) {
+            for (float& v : conv_w) v = static_cast<float>(rng.uniform(-0.15, 0.15));
+            for (float& v : conv_st0) v = static_cast<float>(rng.uniform(-0.2, 0.2));
+        }
+        std::vector<uint8_t> tree_h(static_cast<std::size_t>(m), 0u);
+        if (with_tree) {
+            for (int t = 1; t < m; ++t) tree_h[t] = static_cast<uint8_t>((1u << t) - 1u);
+        }
+        std::vector<float2> delta_h(static_cast<std::size_t>(m) * sh.top_k * sh.inter);
+        if (with_delta) {
+            for (float2& v : delta_h) {
+                v = make_float2(static_cast<float>(rng.uniform(-0.08, 0.08)),
+                                static_cast<float>(rng.uniform(-0.08, 0.08)));
+            }
+        }
+
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<int32_t> didx(idx);
+        DeviceArray<float> dwts(wts), dcw(conv_w);
+        DeviceArray<uint8_t> dtree(tree_h);
+        DeviceArray<float2> ddelta(with_delta ? delta_h : std::vector<float2>(1));
+
+        weights::Expert ex = make_expert_desc(w13, w2, gate_up);
+        ex.w13 = w13_p.get();
+        ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+        ex.w2 = w2_p.get();
+        ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+
+        const auto wb = moe::workspace_bytes(pol, m, 0, sh);
+        DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256u));
+        DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes, 256u) /
+                                   sizeof(uint32_t));
+        CUDA_CHECK(cudaMemsetAsync(dcnt.get(), 0, dcnt.bytes(), stream));
+        moe::Workspace ws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
+
+        DeviceArray<uint16_t> dact_ref(static_cast<std::size_t>(m) * sh.top_k * sh.inter);
+        DeviceArray<float> dout_ref(static_cast<std::size_t>(m) * sh.hidden);
+        DeviceArray<float> dcs_ref(conv_st0), dhist_ref(static_cast<std::size_t>(m) * sh.hidden);
+        const float* cw_p = with_conv ? dcw.get() : nullptr;
+        const float2* dg_p = with_delta ? ddelta.get() : nullptr;
+        moe::up(dx.get(), m, didx.get(), ex, dact_ref.get(), pol, stream, sh, dg_p, &ws);
+        if (with_tree && m > 1) {
+            moe::down_tree(dact_ref.get(), m, didx.get(), dwts.get(), ex, cw_p,
+                           with_conv ? dcs_ref.get() : nullptr, dout_ref.get(),
+                           with_conv ? dhist_ref.get() : nullptr, dtree.get(), ws, pol, stream, sh);
+        } else {
+            moe::down(dact_ref.get(), m, didx.get(), dwts.get(), ex, cw_p,
+                      with_conv ? dcs_ref.get() : nullptr, dout_ref.get(),
+                      with_conv ? dhist_ref.get() : nullptr, ws, pol, stream, sh);
+        }
+
+        DeviceArray<float> dout_fused(static_cast<std::size_t>(m) * sh.hidden);
+        DeviceArray<float> dcs_fused(conv_st0),
+            dhist_fused(static_cast<std::size_t>(m) * sh.hidden);
+        if (test_graph) {
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, cw_p,
+                              with_conv ? dcs_fused.get() : nullptr, dout_fused.get(),
+                              with_conv ? dhist_fused.get() : nullptr,
+                              with_tree ? dtree.get() : nullptr, ws, pol, stream, sh, dg_p);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ge, stream));
+            ctx.sync();
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+        } else {
+            moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, cw_p,
+                              with_conv ? dcs_fused.get() : nullptr, dout_fused.get(),
+                              with_conv ? dhist_fused.get() : nullptr,
+                              with_tree ? dtree.get() : nullptr, ws, pol, stream, sh, dg_p);
+            ctx.sync();
+        }
+
+        const auto h_ref = dout_ref.download();
+        const auto h_fus = dout_fused.download();
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < h_ref.size(); ++i) {
+            const double d = static_cast<double>(h_fus[i]) - static_cast<double>(h_ref[i]);
+            num += d * d;
+            den += static_cast<double>(h_ref[i]) * static_cast<double>(h_ref[i]);
+        }
+        const double l2 = std::sqrt(num / std::max(den, 1e-12));
+        bool pass = std::isfinite(l2) && l2 < 0.01;
+
+        double sl2 = 0.0;
+        if (!with_conv && !with_tree) {
+            const std::size_t n_x_blks = static_cast<std::size_t>(m) * (sh.hidden / 32);
+            std::vector<int32_t> x_qs_h(n_x_blks * 8u, 0);
+            std::vector<float> x_ds_h(n_x_blks * 2u, 0.0f);
+            for (std::size_t b = 0; b < n_x_blks; ++b) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32u + j]));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? 127.0f * (1.0f / amax) : 0.0f;
+                int sum_q = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const int q =
+                        std::clamp(static_cast<int>(std::nearbyint(x[b * 32u + j] * inv_d)), -127, 127);
+                    sum_q += q;
+                    reinterpret_cast<int8_t*>(x_qs_h.data())[b * 32u + j] = static_cast<int8_t>(q);
+                }
+                x_ds_h[b * 2u] = d;
+                x_ds_h[b * 2u + 1u] = d * static_cast<float>(sum_q);
+            }
+            DeviceArray<int32_t> dx_qs(x_qs_h);
+            DeviceArray<float> dx_ds(x_ds_h);
+            const float* slots_p = moe::up_down_s8tc_slots(
+                nullptr, m, didx.get(), dwts.get(), ex, ws, pol, stream, sh, dg_p, dx_qs.get(),
+                dx_ds.get());
+            std::vector<float> h_slots(static_cast<std::size_t>(m) * sh.top_k * sh.hidden);
+            CUDA_CHECK(cudaMemcpyAsync(h_slots.data(), slots_p, h_slots.size() * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            ctx.sync();
+            double snum = 0.0;
+            for (int mi = 0; mi < m; ++mi) {
+                for (int c = 0; c < sh.hidden; ++c) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        acc += h_slots[(static_cast<std::size_t>(mi) * sh.top_k + k) * sh.hidden + c];
+                    }
+                    const double d = static_cast<double>(round_bf16_f32(acc)) -
+                                     static_cast<double>(h_fus[static_cast<std::size_t>(mi) * sh.hidden + c]);
+                    snum += d * d;
+                }
+            }
+            sl2 = std::sqrt(snum / std::max(den, 1e-12));
+            pass &= (std::isfinite(sl2) && sl2 < 1e-5);
+        }
+        std::printf(
+            "%s s8tc fused %.*s/%.*s %s H=%d I=%d m=%d conv=%d tree=%d dg=%d gr=%d: rel=%.5f sl=%.5f\n",
+            pass ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w13.fmt).size()),
+            weights::name_of(w13.fmt).data(), static_cast<int>(weights::name_of(w2.fmt).size()),
+            weights::name_of(w2.fmt).data(), gate_up == weights::GateUpLayout::split ? "split" : "inter",
+            sh.hidden, sh.inter, m, int(with_conv), int(with_tree), int(with_delta),
+            int(test_graph), l2, sl2);
+        ok &= pass;
+    };
+
+    verify_fused_s8tc(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_q4k, q4_w2_q4k_p,
+                      weights::GateUpLayout::split, 8, false, false, false, true);
+    verify_fused_s8tc(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_iq, q4_w2_iq_p,
+                      weights::GateUpLayout::interleaved, 4, true, true, true, false);
+    verify_fused_s8tc(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_iq, q4_w2_iq_p,
+                      weights::GateUpLayout::split, 2, false, false, true, false);
+
     {
         const moe::Shape ink_sh{k_h, k_i, k_e_total, k_topk, true};
         const ExpertMatrix ink_w13 =
@@ -3204,6 +3397,19 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
                        true, false, false);
         compare_decode(ink_sh, ink_w13, ink_w13_p, ink_w2, nullptr, weights::GateUpLayout::split, 4,
                        true, true, false);
+    }
+    {
+        const moe::Shape ink_fsh{k_h, 1024, k_e_total, k_topk, true};
+        const ExpertMatrix ink_fw13 =
+            make_expert_matrix(rng, 2 * ink_fsh.inter, ink_fsh.hidden, weights::ExpertFormat::q4_k,
+                               0.03);
+        const ExpertMatrix ink_fw2 =
+            make_expert_matrix(rng, ink_fsh.hidden, ink_fsh.inter, weights::ExpertFormat::q4_k,
+                               0.03);
+        const DeviceArray<uint8_t> ink_fw13_p = repack_and_verify_bit_exact(ink_fw13);
+        const DeviceArray<uint8_t> ink_fw2_p = repack_and_verify_bit_exact(ink_fw2);
+        verify_fused_s8tc(ink_fsh, ink_fw13, ink_fw13_p, ink_fw2, ink_fw2_p,
+                          weights::GateUpLayout::split, 8, true, true, false, true);
     }
 
     {
