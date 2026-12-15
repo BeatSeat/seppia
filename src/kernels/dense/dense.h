@@ -159,6 +159,30 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 
+void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, Stream stream);
+
+struct W8A8Gemm {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const void* w_i8 = nullptr;
+    int ldw = 0;
+    const float* x_scales = nullptr;
+    const float* w_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    bool w_sign_mag = false;
+};
+static_assert(std::is_trivially_copyable_v<W8A8Gemm>);
+static_assert(!std::is_polymorphic_v<W8A8Gemm>);
+
+bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
+                        const gpu::Facts& facts) noexcept;
+
+void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
+
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
 
@@ -250,6 +274,9 @@ void exl3_dequant_rows_f32(const weights::Dense& w, float* out_f32, Stream strea
 
 void exl3_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
                            void* stage_bf16, std::size_t stage_bytes, Stream stream);
+
+void exl3_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            void* stage_bf16, std::size_t stage_bytes, Stream stream);
 
 void exl3_quant_f32_to_split_q8_0(const float* src_f32, int rows, int cols, void* dst_qs,
                                   void* dst_ds, uint32_t* bad_cnt_dev, Stream stream);
@@ -389,10 +416,6 @@ void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const 
 
 void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,
                       const float* col_scales, int rows, int cols, Stream stream);
-
-void scale_i32_to_bf16(const int32_t* src_i32, int src_ld, void* dst_bf16, int dst_ld,
-                       const float* row_scales, const float* col_scales, int rows, int cols,
-                       Stream stream);
 
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
 

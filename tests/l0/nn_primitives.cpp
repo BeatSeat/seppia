@@ -458,6 +458,54 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
             SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 6e-2);
         }
     }
+
+    if (gpu.facts.cc_major >= 8) {
+        constexpr int k_k = 1024;
+        for (const int n_out : {512, 524}) {
+            const auto w = rand_bf16(rng, std::size_t(n_out) * k_k, 0.2);
+            const auto bias = rand_bf16(rng, n_out, 0.15);
+            DeviceArray<__nv_bfloat16> d_w_bf16(w), d_bias(bias);
+            DeviceArray<uint8_t> d_w_i8(std::size_t(n_out) * k_k);
+            DeviceArray<float> d_w_scales(n_out);
+            kernels::dense::quantize_int8_rows(d_w_bf16.get(), n_out, k_k, d_w_i8.get(),
+                                               d_w_scales.get(), gpu.stream.get());
+            gpu.sync();
+
+            nn::Linear lin_i8{};
+            lin_i8.w = {.data = d_w_i8.get(),
+                        .scales = d_w_scales.get(),
+                        .rows = n_out,
+                        .cols = k_k,
+                        .format = weights::DenseFormat::int8};
+            lin_i8.bias = d_bias.get();
+            lin_i8.facts = &gpu.facts;
+            lin_i8.paths = &gpu.paths;
+
+            for (const int m : {128, 137}) {
+                const auto x = rand_bf16(rng, std::size_t(m) * k_k, 0.25);
+                const auto h0 = rand_bf16(rng, std::size_t(m) * n_out, 0.25);
+                DeviceArray<__nv_bfloat16> d_x(x), d_y(std::size_t(m) * n_out), d_h(h0);
+
+                nn::Ctx mc = nn::Ctx::measure();
+                lin_i8.forward(mc, {nullptr, m, k_k}, {nullptr, m, n_out});
+                lin_i8.add_to(mc, {nullptr, m, k_k}, {nullptr, m, n_out});
+                SEPPIA_TEST_CHECK(mc.total_bytes() < (std::size_t{1} << 20));
+                cuda::Arena scratch(mc.total_bytes());
+                nn::Ctx c =
+                    nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+
+                lin_i8.forward(c, {d_x.get(), m, k_k}, {d_y.get(), m, n_out});
+                lin_i8.add_to(c, {d_x.get(), m, k_k}, {d_h.get(), m, n_out});
+                gpu.sync();
+
+                const auto ref = cpu_gemm_ref(x, w, m, n_out, k_k, &bias);
+                SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 2e-2);
+                std::vector<double> ref_h(ref.size());
+                for (std::size_t i = 0; i < ref.size(); ++i) ref_h[i] = to_f64(h0[i]) + ref[i];
+                SEPPIA_TEST_CHECK(rel_l2(d_h.download(), ref_h) < 2e-2);
+            }
+        }
+    }
 }
 
 void test_dense_quant_and_scale_prefill_shapes(Rng& rng, const GpuContext& gpu) {
