@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 #include "engine/plan.h"
 #include "models/common/head_policy.h"
+#include "tier/disk.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -876,6 +877,96 @@ void test_loop_dormant_constraint_and_idle_slot0_extend() {
     SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
 }
 
+void test_loop_3tier_warm_bg_park_force_park_and_restart() {
+    test::TempDir tmp("engine_loop_3tier");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x12345678ULL;
+    fp.kv_format = kv::Format::fp8;
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 64,
+                                 .checkpoint_slots = 2};
+
+    std::vector<int32_t> warm_pfx(32), turn_prompt(48);
+    for (int i = 0; i < 32; ++i) warm_pfx[static_cast<std::size_t>(i)] = 200 + i;
+    for (int i = 0; i < 48; ++i) turn_prompt[static_cast<std::size_t>(i)] = 500 + i;
+
+    auto make_ops = [](tier::Store& st, std::atomic<int>& snaps, std::atomic<int>& restores) {
+        engine::LoopHostOps ops{};
+        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                          std::optional<models::SlotRef>,
+                                          std::vector<std::byte>& out) {
+            ++snaps;
+            out.assign(pids.size() * 64u, std::byte{0x5A});
+            return !out.empty();
+        };
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5A});
+            const auto id = st.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) {
+            ++restores;
+            std::vector<std::byte> blob(pids.size() * 64u);
+            return st.restore_bytes(id, blob);
+        };
+        return ops;
+    };
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 64,
+                                 .min_park_tokens = 32,
+                                 .cache_isolation = tier::CacheIsolation::tenant};
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    {
+        auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        FakeBatchRuntime runtime(spec);
+        runtime.init_batch_pool({4, 64, 64, 2, 0});
+        std::atomic<int> snaps{0}, restores{0};
+        engine::Loop loop(runtime, nullptr, store.get(), cfg, make_ops(*store, snaps, restores));
+        SEPPIA_TEST_CHECK(loop.warm_prefix(warm_pfx, 101).parked);
+        SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
+
+        (void)loop.generate(Prompt{.ids = turn_prompt, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_CHECK(snaps.load() >= 1);
+        SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 2);
+        SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
+    }
+    {
+        auto reopened = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        SEPPIA_TEST_EQ(reopened->list_entries().size(), std::size_t{2});
+        FakeBatchRuntime runtime(spec);
+        runtime.init_batch_pool({4, 64, 64, 2, 0});
+        std::atomic<int> snaps{0}, restores{0};
+        engine::Loop loop(runtime, nullptr, reopened.get(), cfg, make_ops(*reopened, snaps, restores));
+
+        std::vector<int32_t> q_warm = warm_pfx;
+        q_warm.push_back(999);
+        const GenerateStats sw =
+            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 101}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(sw.reused_tokens, 32);
+        SEPPIA_TEST_CHECK(sw.reuse == ReuseMode::parked);
+        SEPPIA_TEST_CHECK(restores.load() >= 1);
+        SEPPIA_TEST_EQ(
+            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 999}, 2, Sampling{}, {}, sink).reused_tokens,
+            0);
+
+        std::vector<int32_t> q_turn = turn_prompt;
+        q_turn.push_back(777);
+        const GenerateStats st =
+            loop.generate(Prompt{.ids = q_turn, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st.reused_tokens, 48);
+        SEPPIA_TEST_CHECK(st.reuse == ReuseMode::parked);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -889,5 +980,6 @@ int main() {
         test_loop_checkpoint_warm_and_clear_caches();
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
         test_loop_dormant_constraint_and_idle_slot0_extend();
+        test_loop_3tier_warm_bg_park_force_park_and_restart();
     });
 }
