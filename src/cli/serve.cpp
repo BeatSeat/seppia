@@ -232,6 +232,7 @@ int serve(int argc, char** argv) {
             std::cerr << ap.usage() << "seppia serve: error: MODEL path or --model/--models-config is required\n";
             return 2;
         }
+        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(base_options, false);
 
         const auto t_start = std::chrono::steady_clock::now();
         sampling::Defaults model_sampling{};

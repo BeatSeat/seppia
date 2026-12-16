@@ -32,6 +32,7 @@ inline void drain_teardown(Stream stream) noexcept {
 class DeviceGuard {
   public:
     explicit DeviceGuard(int target_device) {
+        if (target_device < 0) return;
         check(cudaGetDevice(&prev_device_), "cudaGetDevice", __FILE__, __LINE__);
         if (target_device != prev_device_) {
             check(cudaSetDevice(target_device), "cudaSetDevice", __FILE__, __LINE__);
@@ -39,10 +40,41 @@ class DeviceGuard {
         }
     }
     ~DeviceGuard() noexcept {
-        if (switched_) (void)cudaSetDevice(prev_device_);
+        if (switched_ && cudaSetDevice(prev_device_) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
     DeviceGuard(const DeviceGuard&) = delete;
     DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+  private:
+    int prev_device_ = -1;
+    bool switched_ = false;
+};
+
+class NothrowDeviceGuard {
+  public:
+    explicit NothrowDeviceGuard(int target_device) noexcept {
+        if (target_device < 0) return;
+        if (cudaGetDevice(&prev_device_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (target_device != prev_device_) {
+            if (cudaSetDevice(target_device) == cudaSuccess) {
+                switched_ = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+    ~NothrowDeviceGuard() noexcept {
+        if (switched_ && cudaSetDevice(prev_device_) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+    NothrowDeviceGuard(const NothrowDeviceGuard&) = delete;
+    NothrowDeviceGuard& operator=(const NothrowDeviceGuard&) = delete;
 
   private:
     int prev_device_ = -1;
