@@ -252,6 +252,8 @@ struct LiveStats {
     int max_ctx_tokens = 0;
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;
+    int active_slots = 0;
+    int max_slots = 1;
     draft::Kind drafter = draft::Kind::none;
     std::string drafter_label;
     float drafter_min_confidence = 0.0f;
@@ -297,6 +299,10 @@ struct Options {
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    int max_batch_slots = 0;
+    tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
+    int itl_target_ms = 0;
+    bool use_multi_slot_spec = true;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> vram_reserve_bytes;
     std::optional<std::size_t> moe_host_bytes;
@@ -304,7 +310,6 @@ struct Options {
     std::vector<std::pair<int, std::size_t>> plan_reclaim_bytes;
     std::optional<int> kv_pool_tokens;
     int kv_pool_floor_tokens = 0;
-    int max_batch_slots = 1;
     gpu::Preset preset = gpu::Preset::auto_pick;
     gpu::Overrides overrides{};
     weights::LayerOverrides weight_overrides{};
@@ -324,7 +329,8 @@ class Engine {
     virtual bool has_vision() const noexcept = 0;
     virtual bool supports_logprobs() const noexcept { return false; }
     virtual bool supports_prompt_logprobs() const noexcept { return false; }
-    virtual bool supports_batched_submit() const noexcept { return false; }
+    virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
+    virtual int max_batch_slots() const noexcept { return 1; }
     virtual int vision_tile_px() const noexcept { return 40; }
     virtual std::span<const int> device_indices() const noexcept {
         return std::span<const int>(&device_index_, 1);
