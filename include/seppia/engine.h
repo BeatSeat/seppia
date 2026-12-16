@@ -220,6 +220,8 @@ struct Options {
     draft::Settings drafter{};
     tier::Settings tier{};
     edit::Settings edit{};
+    std::vector<std::filesystem::path> extra_weights;
+    bool verify_pack = false;
 };
 
 class Engine {
