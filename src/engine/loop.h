@@ -88,7 +88,7 @@ class Loop {
 
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
-    const draft::CostLearner& cost_learner() const noexcept { return cost_learner_; }
+    const draft::DraftCostModel& cost_model() const noexcept { return cost_model_; }
 
   private:
     struct Request {
@@ -172,6 +172,29 @@ class Loop {
         bool drafter_synced = false;
     };
 
+    struct PendingBatchDraft {
+        draft::BatchProposeHandle handle{};
+        int slot_count = 0;
+        int slot_stride_tokens = 0;
+        std::chrono::steady_clock::time_point started_at{};
+        std::array<int32_t, models::k_max_active_slots> slot_ids{};
+        std::array<int32_t, models::k_max_active_slots> anchor_tokens{};
+        std::array<int32_t, models::k_max_active_slots> seq_tokens{};
+    };
+
+    struct BatchDraftProposals {
+        int stride_tokens = 1;
+        std::vector<int32_t> tokens;
+        std::vector<float> confidences;
+        std::array<int32_t, models::k_max_active_slots> counts{};
+        std::array<bool, models::k_max_active_slots> has_neural{};
+        std::array<bool, models::k_max_active_slots> has_suffix{};
+
+        void assign_slot(int decode_index, const int32_t* src_tokens, const float* src_confs,
+                         int token_count, bool from_neural, bool from_suffix) noexcept;
+    };
+
+    void discard_pending_batch_draft() noexcept;
     void release_idle_slot0() noexcept;
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
@@ -181,8 +204,28 @@ class Loop {
     void try_admit_waiting();
     bool admit_one(std::shared_ptr<Request> req);
     void step_prefill(ActiveReq& ar);
-    bool step_solo_spec(ActiveReq& ar);
+    bool step_solo_spec(ActiveReq& active_req);
     void step_batched_decode();
+    static draft::ProposeSlot make_propose_slot(const ActiveReq& active_req,
+                                                int max_draft_tokens) noexcept;
+    int max_slot_draft_tokens(const ActiveReq& active_req, int active_decode_count,
+                              int max_verify_rows, int drafter_max_tokens) const noexcept;
+    int reap_pending_batch_draft(std::span<const std::size_t> decode_indices,
+                                 std::span<const bool> neural_eligible,
+                                 std::span<const int> max_allowed_drafts, bool allow_spec,
+                                 BatchDraftProposals& proposals);
+    void collect_batch_proposals(std::span<const std::size_t> decode_indices,
+                                 std::span<const bool> neural_eligible,
+                                 std::span<const bool> suffix_eligible,
+                                 std::span<const int> max_allowed_drafts, bool fetch_neural,
+                                 bool fetch_suffix, int max_verify_rows,
+                                 BatchDraftProposals& proposals);
+    void commit_batch_results(std::span<const std::size_t> decode_indices,
+                              std::span<const models::SlotInput> slot_inputs,
+                              const models::BatchResult& batch_result, bool used_spec,
+                              bool record_taps);
+    void launch_next_batch_draft(int max_neural_slots, int max_verify_rows,
+                                 int drafter_max_tokens, int stride_tokens);
     void finish_active(std::size_t idx, FinishReason reason, bool allow_seal);
     void fail_active(std::size_t idx, std::exception_ptr ep);
     void preempt_one_victim();
@@ -218,7 +261,8 @@ class Loop {
 
     models::BatchSpec batch_spec_{};
     KvPool kv_pool_;
-    draft::CostLearner cost_learner_{};
+    draft::DraftCostModel cost_model_{};
+    PendingBatchDraft pending_batch_draft_{};
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
@@ -228,12 +272,11 @@ class Loop {
     std::deque<std::shared_ptr<ControlCmd>> control_cmds_;
     std::vector<std::unique_ptr<ActiveReq>> active_;
 
-    bool slot0_is_active_chat_ = false;
-    std::chrono::steady_clock::time_point slot0_last_used_{};
     IdleSlot0 idle_slot0_{};
     double measured_prefill_tok_s_ = 0.0;
     int prefill_chunks_since_decode_ = 0;
 
+    std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};
     std::atomic<int> used_ctx_tokens_{0};
     std::thread worker_;

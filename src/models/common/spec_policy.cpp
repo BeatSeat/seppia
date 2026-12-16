@@ -1,234 +1,291 @@
 #include "models/common/spec_policy.h"
 
-#include "core/perf.h"
-
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 
 namespace seppia::draft {
+namespace {
 
-void CostLearner::Ring::push(double v) noexcept {
-    samples[static_cast<std::size_t>(head)] = v;
-    head = (head + 1) % k_cost_window_samples;
-    if (count < k_cost_window_samples) ++count;
-}
+constexpr double k_prior_base_ms = 1.0;
+constexpr double k_prior_per_row_ms = 0.015;
+constexpr double k_prior_per_expert_ms = 0.012;
+constexpr double k_draft_ema_alpha = 0.20;
+constexpr double k_min_spec_gain_ratio = 1.005;
+constexpr int k_max_window_candidates = 512;
 
-double CostLearner::Ring::trimmed_mean() const noexcept {
-    if (count <= 0) return 0.0;
-    std::array<double, k_cost_window_samples> sorted{};
-    for (int i = 0; i < count; ++i) sorted[static_cast<std::size_t>(i)] = samples[static_cast<std::size_t>(i)];
-    std::sort(sorted.begin(), sorted.begin() + count);
-    const int trim = count >= 8 ? count / 8 : (count >= 4 ? 1 : 0);
-    double sum = 0.0;
-    const int n = count - 2 * trim;
-    for (int i = trim; i < count - trim; ++i) sum += sorted[static_cast<std::size_t>(i)];
-    return n > 0 ? (sum / static_cast<double>(n)) : sorted[0];
-}
-
-void CostLearner::reset() noexcept { buckets_ = {}; }
-
-void CostLearner::record_step(int bucket_idx, Source source, double step_ms, int active_slots,
-                              int total_accepted_tokens, bool was_graph_capture) noexcept {
-    if (bucket_idx <= 0 || bucket_idx >= k_cost_buckets) return;
-    if (active_slots <= 1) return;
-    if (was_graph_capture) return;
-    if (!std::isfinite(step_ms) || step_ms <= 0.0 || active_slots <= 0 || total_accepted_tokens <= 0) {
-        return;
+bool solve_linear_system(const double matrix[3][3], const double rhs[3], int dim,
+                         double solution[3]) noexcept {
+    double aug[3][4]{};
+    for (int row = 0; row < dim; ++row) {
+        for (int col = 0; col < dim; ++col) aug[row][col] = matrix[row][col];
+        aug[row][dim] = rhs[row];
     }
-
-    const double metric =
-        (step_ms * static_cast<double>(active_slots)) / static_cast<double>(total_accepted_tokens);
-    if (!std::isfinite(metric) || metric <= 0.0) return;
-
-    BucketState& b = buckets_[static_cast<std::size_t>(bucket_idx)];
-    if (source == Source::none) {
-        b.plain_ring.push(metric);
-        if (b.plain_warmup_remaining > 0) --b.plain_warmup_remaining;
-        for (SourceState& ss : b.sources) {
-            if (!ss.disabled) continue;
-            ++ss.plain_rounds_while_off;
-            if (ss.plain_rounds_while_off >= k_reprobe_interval_rounds) {
-                ss.plain_rounds_while_off = 0;
-                ss.reprobe_remaining = k_reprobe_rounds;
-                ss.ring.clear();
-                ss.measured_rounds = 0;
+    for (int col = 0; col < dim; ++col) {
+        int pivot_row = col;
+        double pivot_abs = std::fabs(aug[col][col]);
+        for (int row = col + 1; row < dim; ++row) {
+            const double cand_abs = std::fabs(aug[row][col]);
+            if (cand_abs > pivot_abs) {
+                pivot_abs = cand_abs;
+                pivot_row = row;
             }
         }
-        return;
+        if (pivot_abs < 1e-12) return false;
+        if (pivot_row != col) {
+            for (int c = col; c <= dim; ++c) std::swap(aug[col][c], aug[pivot_row][c]);
+        }
+        const double inv_pivot = 1.0 / aug[col][col];
+        for (int c = col; c <= dim; ++c) aug[col][c] *= inv_pivot;
+        for (int row = 0; row < dim; ++row) {
+            if (row == col) continue;
+            const double factor = aug[row][col];
+            for (int c = col; c <= dim; ++c) aug[row][c] -= factor * aug[col][c];
+        }
+    }
+    for (int i = 0; i < dim; ++i) {
+        solution[i] = aug[i][dim];
+        if (!std::isfinite(solution[i])) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void DraftCostModel::configure(int experts, int top_k) noexcept {
+    experts_ = experts > 1 ? experts : 0;
+    top_k_ = (experts_ > 1 && top_k > 0) ? std::min(top_k, experts_) : 0;
+    if (sample_count_ > 0) refit_nnls();
+}
+
+void DraftCostModel::reset() noexcept {
+    base_ms_ = 0.0;
+    per_row_ms_ = 0.0;
+    per_expert_ms_ = 0.0;
+    draft_ms_ = 0.0;
+    has_draft_sample_ = false;
+    samples_ = {};
+    sample_count_ = 0;
+    sample_cursor_ = 0;
+    fitted_ = false;
+}
+
+double DraftCostModel::expected_unique_experts(int rows) const noexcept {
+    if (rows <= 0 || experts_ <= 1 || top_k_ <= 0) return 0.0;
+    const double expert_count = static_cast<double>(experts_);
+    const double miss_prob = 1.0 - static_cast<double>(top_k_) / expert_count;
+    if (miss_prob <= 0.0) return expert_count;
+    return expert_count * (1.0 - std::pow(miss_prob, static_cast<double>(rows)));
+}
+
+void DraftCostModel::observe_verify(int rows, double verify_ms, bool was_graph_capture) noexcept {
+    if (was_graph_capture || rows <= 0 || !std::isfinite(verify_ms) || verify_ms <= 0.0) return;
+    samples_[static_cast<std::size_t>(sample_cursor_)] = VerifyCostSample{rows, verify_ms};
+    sample_cursor_ = (sample_cursor_ + 1) % k_sample_capacity;
+    if (sample_count_ < k_sample_capacity) ++sample_count_;
+    refit_nnls();
+}
+
+void DraftCostModel::observe_draft(double draft_ms) noexcept {
+    if (!std::isfinite(draft_ms) || draft_ms < 0.0) return;
+    if (!has_draft_sample_) {
+        draft_ms_ = draft_ms;
+        has_draft_sample_ = true;
+    } else {
+        draft_ms_ = (1.0 - k_draft_ema_alpha) * draft_ms_ + k_draft_ema_alpha * draft_ms;
+    }
+}
+
+void DraftCostModel::refit_nnls() noexcept {
+    fitted_ = false;
+    if (sample_count_ < 4) return;
+    int min_rows = samples_[0].verify_rows;
+    int max_rows = samples_[0].verify_rows;
+    for (int i = 1; i < sample_count_; ++i) {
+        min_rows = std::min(min_rows, samples_[static_cast<std::size_t>(i)].verify_rows);
+        max_rows = std::max(max_rows, samples_[static_cast<std::size_t>(i)].verify_rows);
+    }
+    if (min_rows == max_rows) return;
+
+    double gram[3][3] = {};
+    double rhs[3] = {};
+    double target_sq_sum = 0.0;
+    for (int i = 0; i < sample_count_; ++i) {
+        const VerifyCostSample& sample = samples_[static_cast<std::size_t>(i)];
+        const double features[3] = {1.0, static_cast<double>(sample.verify_rows),
+                                    expected_unique_experts(sample.verify_rows)};
+        const double step_ms = sample.step_ms;
+        target_sq_sum += step_ms * step_ms;
+        for (int row = 0; row < 3; ++row) {
+            rhs[row] += features[row] * step_ms;
+            for (int col = 0; col < 3; ++col) gram[row][col] += features[row] * features[col];
+        }
     }
 
-    const int si = source_index(source);
-    if (si < 0) return;
-    SourceState& ss = b.sources[static_cast<std::size_t>(si)];
-    ss.ring.push(metric);
-    ++ss.measured_rounds;
+    double best_sse = std::numeric_limits<double>::infinity();
+    double best_params[3] = {0.0, 0.0, 0.0};
+    bool found = false;
 
-    const double plain = b.plain_ring.trimmed_mean();
-    const double spec = ss.ring.trimmed_mean();
-
-    if (ss.reprobe_remaining > 0) {
-        --ss.reprobe_remaining;
-        if (ss.reprobe_remaining == 0) {
-            if (plain > 0.0 && spec < plain * static_cast<double>(k_spec_shutoff_ratio)) {
-                ss.disabled = false;
-                ss.rounds_since_baseline = 0;
-            } else {
-                ss.disabled = true;
-                ss.plain_rounds_while_off = 0;
+    for (int active_mask = 1; active_mask < 8; ++active_mask) {
+        int active_cols[3] = {};
+        int dim = 0;
+        for (int col = 0; col < 3; ++col) {
+            if ((active_mask & (1 << col)) != 0) active_cols[dim++] = col;
+        }
+        double sub_matrix[3][3] = {};
+        double sub_rhs[3] = {};
+        for (int row = 0; row < dim; ++row) {
+            sub_rhs[row] = rhs[active_cols[row]];
+            for (int col = 0; col < dim; ++col) {
+                sub_matrix[row][col] = gram[active_cols[row]][active_cols[col]];
             }
         }
-        return;
-    }
+        double sub_solution[3] = {};
+        if (!solve_linear_system(sub_matrix, sub_rhs, dim, sub_solution)) continue;
 
-    if (ss.disabled) return;
-    ++ss.rounds_since_baseline;
-    if (ss.rounds_since_baseline >= k_baseline_refresh_rounds) {
-        ss.rounds_since_baseline = 0;
-        b.plain_warmup_remaining = k_plain_warmup_rounds;
-    }
+        double params[3] = {0.0, 0.0, 0.0};
+        bool non_negative = true;
+        for (int row = 0; row < dim; ++row) {
+            if (sub_solution[row] < -1e-9) {
+                non_negative = false;
+                break;
+            }
+            params[active_cols[row]] = std::max(0.0, sub_solution[row]);
+        }
+        if (!non_negative) continue;
 
-    if (b.plain_warmup_remaining == 0 && b.plain_ring.count >= k_plain_warmup_rounds &&
-        ss.measured_rounds >= k_spec_warmup_rounds && plain > 0.0 &&
-        spec >= plain * static_cast<double>(k_spec_shutoff_ratio)) {
-        ss.disabled = true;
-        ss.plain_rounds_while_off = 0;
-        if (!ss.shutoff_noted) {
-            ss.shutoff_noted = true;
-            perf::state().note_engine(
-                "cost_learner_shutoff",
-                "batched speculation slower than 0.98x plain decode; auto-disabled");
+        double sse = target_sq_sum;
+        for (int row = 0; row < 3; ++row) {
+            sse -= 2.0 * params[row] * rhs[row];
+            for (int col = 0; col < 3; ++col) sse += params[row] * gram[row][col] * params[col];
+        }
+        if (sse < best_sse) {
+            best_sse = sse;
+            best_params[0] = params[0];
+            best_params[1] = params[1];
+            best_params[2] = params[2];
+            found = true;
         }
     }
-}
 
-bool CostLearner::needs_plain_calibration(int bucket_idx) const noexcept {
-    if (bucket_idx <= 0 || bucket_idx >= k_cost_buckets) return false;
-    return buckets_[static_cast<std::size_t>(bucket_idx)].plain_warmup_remaining > 0;
-}
-
-bool CostLearner::is_enabled(int bucket_idx, Source source) const noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return false;
-    const int si = source_index(source);
-    if (si < 0) return false;
-    if (bucket_idx == 0) return true;
-    const SourceState& ss = buckets_[static_cast<std::size_t>(bucket_idx)].sources[static_cast<std::size_t>(si)];
-    return !ss.disabled || ss.reprobe_remaining > 0;
-}
-
-bool CostLearner::is_reprobing(int bucket_idx, Source source) const noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return false;
-    const int si = source_index(source);
-    if (si < 0) return false;
-    return buckets_[static_cast<std::size_t>(bucket_idx)].sources[static_cast<std::size_t>(si)].reprobe_remaining > 0;
-}
-
-double CostLearner::plain_metric(int bucket_idx) const noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return 0.0;
-    return buckets_[static_cast<std::size_t>(bucket_idx)].plain_ring.trimmed_mean();
-}
-
-double CostLearner::spec_metric(int bucket_idx, Source source) const noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return 0.0;
-    const int si = source_index(source);
-    if (si < 0) return 0.0;
-    return buckets_[static_cast<std::size_t>(bucket_idx)].sources[static_cast<std::size_t>(si)].ring.trimmed_mean();
-}
-
-Plan Planner::build(const models::BatchSpec& spec, const SlotCaps& caps,
-                    const CostLearner& learner, std::span<const SlotPlanInput> slots,
-                    bool allow_multi_slot_spec) noexcept {
-    Plan out{};
-    const int active = std::min(static_cast<int>(slots.size()), models::k_max_active_slots);
-    out.active_slots = active;
-    out.bucket_slots = models::pick_slot_bucket(active);
-    out.total_rows = active;
-    if (active <= 0 || !allow_multi_slot_spec || !spec.supports_spec_verify()) return out;
-
-    const int bucket_idx = models::slot_bucket_index(out.bucket_slots);
-    int max_verify_bucket = 0;
-    for (int b : models::k_verify_bucket_rows) {
-        if (b <= spec.max_spec_verify_rows) max_verify_bucket = b;
+    if (found && (best_params[0] + best_params[1] + best_params[2]) > 0.0) {
+        base_ms_ = best_params[0];
+        per_row_ms_ = best_params[1];
+        per_expert_ms_ = best_params[2];
+        fitted_ = true;
     }
-    const int extra_budget = std::max(0, max_verify_bucket - active);
-    if (extra_budget <= 0) return out;
+}
 
-    const int max_neural = std::min(spec.max_neural_spec_slots, caps.max_neural_slots);
-    const int max_suffix = std::min(spec.max_suffix_spec_slots, caps.max_suffix_slots);
-
-    const bool neural_eligible_batch = active <= max_neural && learner.is_enabled(bucket_idx, Source::neural);
-    const bool suffix_eligible_batch = active <= max_suffix && learner.is_enabled(bucket_idx, Source::suffix);
-
-    if (learner.needs_plain_calibration(bucket_idx)) {
-        out.wants_neural_reanchor = neural_eligible_batch;
-        return out;
+double DraftCostModel::predict_verify_ms(int rows) const noexcept {
+    const int clamped_rows = rows > 1 ? rows : 1;
+    const double unique_experts = expected_unique_experts(clamped_rows);
+    if (fitted_) {
+        const double pred_ms =
+            base_ms_ + per_row_ms_ * static_cast<double>(clamped_rows) +
+            per_expert_ms_ * unique_experts;
+        return pred_ms > 1e-4 ? pred_ms : 1e-4;
     }
+    const double prior_ms =
+        k_prior_base_ms + k_prior_per_row_ms * static_cast<double>(clamped_rows) +
+        k_prior_per_expert_ms * unique_experts;
+    if (sample_count_ > 0) {
+        double scale_sum = 0.0;
+        for (int i = 0; i < sample_count_; ++i) {
+            const VerifyCostSample& sample = samples_[static_cast<std::size_t>(i)];
+            const double sample_prior_ms =
+                k_prior_base_ms + k_prior_per_row_ms * static_cast<double>(sample.verify_rows) +
+                k_prior_per_expert_ms * expected_unique_experts(sample.verify_rows);
+            if (sample_prior_ms > 1e-6) scale_sum += sample.step_ms / sample_prior_ms;
+        }
+        const double scale = scale_sum / static_cast<double>(sample_count_);
+        if (std::isfinite(scale) && scale > 0.0) return std::max(1e-4, prior_ms * scale);
+    }
+    return prior_ms;
+}
 
-    auto is_slot_eligible = [](const SlotPlanInput& s) noexcept {
-        return s.slot_id >= 0 && !s.has_logprobs && !s.has_constraint && s.rem_tokens > 1 &&
-               s.rem_ctx_tokens > 1 && s.max_draft_tokens > 0;
+BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots,
+                                  const DraftCostModel& cost, int max_verify_rows,
+                                  float min_cum_prob) noexcept {
+    BatchWindowPlan out{};
+    const int active_slots = std::min(static_cast<int>(slots.size()), models::k_max_active_slots);
+    out.total_rows = active_slots;
+    if (active_slots <= 0 || max_verify_rows <= active_slots) return out;
+
+    struct StepCandidate {
+        int16_t slot_index = 0;
+        int16_t step_index = 0;
+        float joint_prob = 0.0f;
+        bool is_neural = false;
     };
+    std::array<StepCandidate, k_max_window_candidates> candidates{};
+    int candidate_count = 0;
 
-    Source chosen = Source::none;
-    if (neural_eligible_batch) {
-        bool any_synced = false;
-        bool any_unsynced = false;
-        for (int i = 0; i < active; ++i) {
-            if (!is_slot_eligible(slots[static_cast<std::size_t>(i)])) continue;
-            if (slots[static_cast<std::size_t>(i)].neural_synced_pos ==
-                slots[static_cast<std::size_t>(i)].seq_tokens) {
-                any_synced = true;
-            } else {
-                any_unsynced = true;
-            }
+    for (int slot_idx = 0; slot_idx < active_slots; ++slot_idx) {
+        const SlotDraftCandidate& slot = slots[static_cast<std::size_t>(slot_idx)];
+        if (slot.slot_id < 0 || slot.max_allowed_drafts <= 0 || slot.proposed_count <= 0 ||
+            slot.step_probs == nullptr) {
+            continue;
         }
-        if (any_synced) {
-            chosen = Source::neural;
-            out.wants_neural_reanchor = any_unsynced;
-        } else if (any_unsynced) {
-            out.wants_neural_reanchor = true;
-            if (suffix_eligible_batch) chosen = Source::suffix;
+        const int limit_tokens = std::min(slot.max_allowed_drafts, slot.proposed_count);
+        float joint_prob = 1.0f;
+        for (int step = 0; step < limit_tokens && candidate_count < k_max_window_candidates;
+             ++step) {
+            joint_prob *= std::clamp(slot.step_probs[step], 0.0f, 1.0f);
+            if (joint_prob < min_cum_prob) break;
+            candidates[static_cast<std::size_t>(candidate_count++)] = StepCandidate{
+                static_cast<int16_t>(slot_idx), static_cast<int16_t>(step), joint_prob,
+                slot.has_neural};
         }
-    } else if (suffix_eligible_batch) {
-        chosen = Source::suffix;
+    }
+    if (candidate_count == 0) return out;
+
+    std::sort(candidates.begin(), candidates.begin() + candidate_count,
+              [](const StepCandidate& lhs, const StepCandidate& rhs) noexcept {
+                  if (lhs.joint_prob != rhs.joint_prob) return lhs.joint_prob > rhs.joint_prob;
+                  if (lhs.step_index != rhs.step_index) return lhs.step_index < rhs.step_index;
+                  return lhs.slot_index < rhs.slot_index;
+              });
+
+    const int min_bucket_rows = models::pick_slot_bucket(active_slots);
+    const double baseline_ms = std::max(1e-4, cost.predict_verify_ms(min_bucket_rows));
+    const double baseline_rate = static_cast<double>(active_slots) / baseline_ms;
+    const double draft_ms = cost.sample_count() > 0 ? cost.draft_ms() : 0.0;
+    double best_rate = baseline_rate;
+    int best_draft_rows = 0;
+    double expected_tokens = static_cast<double>(active_slots);
+    bool uses_neural = false;
+    const int max_draft_rows = std::min(candidate_count, max_verify_rows - active_slots);
+
+    for (int draft_rows = 1; draft_rows <= max_draft_rows; ++draft_rows) {
+        const StepCandidate& cand = candidates[static_cast<std::size_t>(draft_rows - 1)];
+        const int total_rows = active_slots + draft_rows;
+        const int bucket_rows =
+            models::pick_verify_bucket_rows(std::max(total_rows, min_bucket_rows));
+        if (bucket_rows > max_verify_rows) break;
+        expected_tokens += static_cast<double>(cand.joint_prob);
+        if (cand.is_neural) uses_neural = true;
+        const double step_ms =
+            std::max(1e-4, cost.predict_verify_ms(bucket_rows) + (uses_neural ? draft_ms : 0.0));
+        const double rate = expected_tokens / step_ms;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_draft_rows = draft_rows;
+        }
     }
 
-    if (chosen == Source::none) return out;
+    if (best_draft_rows <= 0 || best_rate <= baseline_rate * k_min_spec_gain_ratio) return out;
 
-    std::array<int, models::k_max_active_slots> order{};
-    int eligible_n = 0;
-    for (int i = 0; i < active; ++i) {
-        const SlotPlanInput& s = slots[static_cast<std::size_t>(i)];
-        if (!is_slot_eligible(s)) continue;
-        if (chosen == Source::neural && s.neural_synced_pos != s.seq_tokens) continue;
-        order[static_cast<std::size_t>(eligible_n++)] = i;
+    for (int i = 0; i < best_draft_rows; ++i) {
+        const StepCandidate& cand = candidates[static_cast<std::size_t>(i)];
+        int32_t& chosen = out.chosen_drafts[static_cast<std::size_t>(cand.slot_index)];
+        const int32_t want = static_cast<int32_t>(cand.step_index) + 1;
+        if (want > chosen) chosen = want;
     }
-    if (eligible_n == 0) return out;
-
-    std::sort(order.begin(), order.begin() + eligible_n, [&](int a, int b) {
-        const float ga = slots[static_cast<std::size_t>(a)].expected_accept;
-        const float gb = slots[static_cast<std::size_t>(b)].expected_accept;
-        if (ga != gb) return ga > gb;
-        return a < b;
-    });
-
-    const int slot_draft_cap = active >= 8 ? 2 : (active >= 4 ? 3 : (active == 3 ? 4 : 16));
-    int rem_extra = extra_budget;
-    int assigned_extra = 0;
-    for (int k = 0; k < eligible_n && rem_extra > 0; ++k) {
-        const int idx = order[static_cast<std::size_t>(k)];
-        const SlotPlanInput& s = slots[static_cast<std::size_t>(idx)];
-        const int cap =
-            std::min({slot_draft_cap, s.max_draft_tokens, s.rem_tokens - 1, s.rem_ctx_tokens - 1, rem_extra});
-        if (cap <= 0) continue;
-        out.draft_tokens[static_cast<std::size_t>(idx)] = cap;
-        rem_extra -= cap;
-        assigned_extra += cap;
-    }
-
-    if (assigned_extra <= 0) return out;
-    out.source = chosen;
-    out.total_rows = active + assigned_extra;
-    out.verify_bucket_rows = models::pick_verify_bucket_rows(out.total_rows);
+    out.total_rows = active_slots + best_draft_rows;
+    out.verify_bucket_rows =
+        models::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
+    out.use_spec = true;
     return out;
 }
 
