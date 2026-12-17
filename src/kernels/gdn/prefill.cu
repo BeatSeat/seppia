@@ -22,6 +22,8 @@ constexpr int k_kp = k_head_dim + 8;
 constexpr int k_pp = k_chunk + 8;
 constexpr int k_k_exp = 14;
 constexpr int k_q_exp = 17;
+constexpr int k_k16_exp = 6;
+constexpr int k_q16_exp = 9;
 
 struct alignas(16) ChunkQk16 {
     uint16_t k[k_chunk16 * k_head_dim];
@@ -42,8 +44,8 @@ static_assert(sizeof(ChunkCtrl16) == 2256u);
 static_assert((sizeof(ChunkCtrl16) & 15u) == 0u);
 
 struct alignas(16) PrepSmem16 {
-    uint16_t k_bf16[k_chunk16 * k_head_dim];
-    uint16_t q_bf16[k_chunk16 * k_head_dim];
+    uint16_t k_f16[k_chunk16 * k_head_dim];
+    uint16_t q_f16[k_chunk16 * k_head_dim];
     float raw_kk[k_chunk16][k_chunk16 + 1];
     float raw_qk[k_chunk16][k_chunk16 + 1];
     float t_mat[4][k_chunk16][k_chunk16 + 1];
@@ -312,8 +314,9 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
     }
     __syncthreads();
 
-    const float extra = is_k ? 1.0f : rsqrtf(static_cast<float>(k_head_dim));
-    uint16_t* const smem_dst = is_k ? smem.k_bf16 : smem.q_bf16;
+    const float extra = is_k ? pow2_f32(k_k16_exp)
+                             : (rsqrtf(static_cast<float>(k_head_dim)) * pow2_f32(k_q16_exp));
+    uint16_t* const smem_dst = is_k ? smem.k_f16 : smem.q_f16;
     const int c8 = d >> 3;
     const int sub = d & 7;
 #pragma unroll
@@ -321,29 +324,31 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
         const float ss = smem.ss[is_k][r][0] + smem.ss[is_k][r][1] + smem.ss[is_k][r][2] +
                          smem.ss[is_k][r][3];
         const float inv = (r < valid) ? (rsqrtf(ss + eps) * extra) : 0.0f;
-        smem_dst[swizzle_chunk<16>(r, c8) + sub] = f32_to_bf16_bits(vals[r] * inv);
+        smem_dst[swizzle_chunk<16>(r, c8) + sub] = __half_as_ushort(__float2half_rn(vals[r] * inv));
     }
     __syncthreads();
 
     ChunkQk16& qk_out = qk_buf[static_cast<std::size_t>(hk) * num_chunks + c];
-    reinterpret_cast<uint4*>(qk_out.k)[tid] = reinterpret_cast<const uint4*>(smem.k_bf16)[tid];
-    reinterpret_cast<uint4*>(qk_out.q)[tid] = reinterpret_cast<const uint4*>(smem.q_bf16)[tid];
+    reinterpret_cast<uint4*>(qk_out.k)[tid] = reinterpret_cast<const uint4*>(smem.k_f16)[tid];
+    reinterpret_cast<uint4*>(qk_out.q)[tid] = reinterpret_cast<const uint4*>(smem.q_f16)[tid];
 
     if (wid < 2) {
         const int a_row_ld = lane & 15;
         const int a_c2 = lane >> 4;
         const int b_row_ld = 8 * (lane >> 4) + (lane & 7);
         const int b_c_ld = (lane >> 3) & 1;
-        const uint16_t* const a_src = (wid == 0) ? smem.k_bf16 : smem.q_bf16;
+        const uint16_t* const a_src = (wid == 0) ? smem.k_f16 : smem.q_f16;
+        const float descale =
+            (wid == 0) ? pow2_f32(-2 * k_k16_exp) : pow2_f32(-(k_q16_exp + k_k16_exp));
         float c0[4] = {};
         float c1[4] = {};
 #pragma unroll
         for (int kk = 0; kk < k_head_dim / 16; ++kk) {
             uint32_t a[4], b[4];
             ldmatrix_x4(a, a_src + swizzle_chunk<16>(a_row_ld, 2 * kk + a_c2));
-            ldmatrix_x4(b, smem.k_bf16 + swizzle_chunk<16>(b_row_ld, 2 * kk + b_c_ld));
-            mma_m16n8k16_bf16(c0, a, b[0], b[1]);
-            mma_m16n8k16_bf16(c1, a, b[2], b[3]);
+            ldmatrix_x4(b, smem.k_f16 + swizzle_chunk<16>(b_row_ld, 2 * kk + b_c_ld));
+            mma_m16n8k16_f16(c0, a, b[0], b[1]);
+            mma_m16n8k16_f16(c1, a, b[2], b[3]);
         }
         const float* cs[2] = {c0, c1};
 #pragma unroll
@@ -353,9 +358,9 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
                 const int t = gid + 8 * (q_i >> 1);
                 const int i = 8 * nt + 2 * tig + (q_i & 1);
                 if (wid == 0) {
-                    if (i < t) smem.raw_kk[t][i] = cs[nt][q_i];
+                    if (i < t) smem.raw_kk[t][i] = cs[nt][q_i] * descale;
                 } else if (i <= t) {
-                    smem.raw_qk[t][i] = cs[nt][q_i];
+                    smem.raw_qk[t][i] = cs[nt][q_i] * descale;
                 }
             }
         }
@@ -686,18 +691,40 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
             v_conv[3] = __bfloat162float(smem.v[st][gid + 8][v0 + vc + 1]);
         }
 
+        float ms = 0.0f;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            ms = fmaxf(ms, fmaxf(fmaxf(fabsf(s[kk][0]), fabsf(s[kk][1])),
+                                 fmaxf(fabsf(s[kk][2]), fabsf(s[kk][3]))));
+        }
+        const int es = fp16_scale_exp(warp_reduce_max(ms));
+        const float sc_s = pow2_f32(es);
         float xt[4] = {};
         float qs[4] = {};
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            const uint32_t sb0 = movmatrix_x1(pack_bf16x2(s[kk][0], s[kk][1]));
-            const uint32_t sb1 = movmatrix_x1(pack_bf16x2(s[kk][2], s[kk][3]));
+            uint32_t sh0, sl0, sh1, sl1;
+            split_f16x2(s[kk][0] * sc_s, s[kk][1] * sc_s, sh0, sl0);
+            split_f16x2(s[kk][2] * sc_s, s[kk][3] * sc_s, sh1, sl1);
+            const uint32_t sbh0 = movmatrix_x1(sh0);
+            const uint32_t sbh1 = movmatrix_x1(sh1);
+            const uint32_t sbl0 = movmatrix_x1(sl0);
+            const uint32_t sbl1 = movmatrix_x1(sl1);
             uint32_t ak[4], aq[4];
             const int off = swizzle_chunk<16>(a_row_ld, 2 * kk + a_c2);
             ldmatrix_x4(ak, &smem.qk[st].k[off]);
             ldmatrix_x4(aq, &smem.qk[st].q[off]);
-            mma_m16n8k16_bf16(xt, ak, sb0, sb1);
-            mma_m16n8k16_bf16(qs, aq, sb0, sb1);
+            mma_m16n8k16_f16(xt, ak, sbl0, sbl1);
+            mma_m16n8k16_f16(xt, ak, sbh0, sbh1);
+            mma_m16n8k16_f16(qs, aq, sbl0, sbl1);
+            mma_m16n8k16_f16(qs, aq, sbh0, sbh1);
+        }
+        const float desc_xt = pow2_f32(-(k_k16_exp + es));
+        const float desc_qs = pow2_f32(-(k_q16_exp + es));
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) {
+            xt[q_i] *= desc_xt;
+            qs[q_i] *= desc_qs;
         }
 
         const float b0 = smem.ctrl[st].beta[gid];
@@ -744,8 +771,21 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
 
         const float dec0 = smem.ctrl[st].exp_dec[gid];
         const float dec1 = smem.ctrl[st].exp_dec[gid + 8];
-        const uint32_t ddb0 = movmatrix_x1(pack_bf16x2(dt[0] * dec0, dt[1] * dec0));
-        const uint32_t ddb1 = movmatrix_x1(pack_bf16x2(dt[2] * dec1, dt[3] * dec1));
+        const float dd0 = dt[0] * dec0;
+        const float dd1 = dt[1] * dec0;
+        const float dd2 = dt[2] * dec1;
+        const float dd3 = dt[3] * dec1;
+        const int edd = fp16_scale_exp(
+            warp_reduce_max(fmaxf(fmaxf(fabsf(dd0), fabsf(dd1)), fmaxf(fabsf(dd2), fabsf(dd3)))));
+        const float sc_dd = pow2_f32(edd);
+        const float desc_u = pow2_f32(-(k_k16_exp + edd));
+        uint32_t ddh0, ddl0, ddh1, ddl1;
+        split_f16x2(dd0 * sc_dd, dd1 * sc_dd, ddh0, ddl0);
+        split_f16x2(dd2 * sc_dd, dd3 * sc_dd, ddh1, ddl1);
+        const uint32_t ddbh0 = movmatrix_x1(ddh0);
+        const uint32_t ddbh1 = movmatrix_x1(ddh1);
+        const uint32_t ddbl0 = movmatrix_x1(ddl0);
+        const uint32_t ddbl1 = movmatrix_x1(ddl1);
         const float ch_dec = smem.ctrl[st].chunk_decay;
 
 #pragma unroll
@@ -753,10 +793,11 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
             float u[4] = {};
             uint32_t ak[4];
             ldmatrix_x4_trans(ak, &smem.qk[st].k[swizzle_chunk<16>(b_row_ld, 2 * mt + b_c_ld)]);
-            mma_m16n8k16_bf16(u, ak, ddb0, ddb1);
+            mma_m16n8k16_f16(u, ak, ddbl0, ddbl1);
+            mma_m16n8k16_f16(u, ak, ddbh0, ddbh1);
 #pragma unroll
             for (int q_i = 0; q_i < 4; ++q_i) {
-                s[mt][q_i] = fmaf(s[mt][q_i], ch_dec, u[q_i]);
+                s[mt][q_i] = fmaf(u[q_i], desc_u, s[mt][q_i] * ch_dec);
             }
         }
 

@@ -31,9 +31,9 @@ void down_nvfp4_bf16tc_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
 void down_nvfp4_bf16tc_slots_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                   const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
                                   float* slots_f32, const LaunchPolicy& policy, const Shape& shape,
-                                  cudaStream_t stream, bool prestage_wl) {
+                                  cudaStream_t stream) {
     launch_down_nvfp4_bf16tc_slots_impl(act_bf16, m, idx, wl, wts, expert, slots_f32, policy, shape,
-                                        stream, prestage_wl);
+                                        stream);
 }
 
 void down_nvfp4_bf16tc_residual_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
