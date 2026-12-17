@@ -3299,11 +3299,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             const bool rec_taps =
                 req.record_taps && active_drafter->has_taps() && num_taps_ > 0 &&
                 state_->dev_batch_taps != nullptr;
-            const std::array<draft::ObserveSlot, 1> obs{
-                draft::ObserveSlot{slot_id, req.start_pos + 1, 0, total}};
-            active_drafter->observe_slots(obs, req.tokens,
-                                          rec_taps ? state_->dev_batch_taps : nullptr,
-                                          num_taps_ * model_.hidden, stream);
+            active_drafter->observe_slot(slot_id, req.start_pos, req.tokens,
+                                         rec_taps ? state_->dev_batch_taps : nullptr, stream);
         }
 
         if (slot_id == 0) state_->cur_pos = req.start_pos + total;

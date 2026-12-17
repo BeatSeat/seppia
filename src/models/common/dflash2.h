@@ -774,6 +774,10 @@ class DFlash2 final : public draft::Drafter {
     cuda::PinnedHost cascade_io_pinned_{};
     cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
+    cuda::Event batch_commit_h2d_done_{};
+    cuda::Event batch_draft_h2d_done_{};
+    bool batch_commit_h2d_inflight_ = false;
+    bool batch_draft_h2d_inflight_ = false;
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
     model::GraphCache<BatchCommitGraphKey, std::monostate, 24> batch_commit_graphs_;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};

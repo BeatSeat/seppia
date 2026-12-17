@@ -654,6 +654,8 @@ struct State {
     cuda::Event draft_fork_event;
     cuda::Event draft_join_event;
     cuda::Event ev_in_consumed;
+    cuda::Event ev_flush_gdn_h2d_done;
+    bool flush_gdn_h2d_in_flight = false;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
 

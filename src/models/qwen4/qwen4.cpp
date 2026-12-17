@@ -201,6 +201,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->draft_fork_event = cuda::Event::create();
     state_->draft_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
+    state_->ev_flush_gdn_h2d_done = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
     state_->prefill_tok_done[1] = cuda::Event::create();
@@ -265,6 +266,10 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         if (state_->step_in_in_flight && state_->ev_in_consumed) {
             cuda::drain_teardown(state_->ev_in_consumed);
             state_->step_in_in_flight = false;
+        }
+        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+            cuda::drain_teardown(state_->ev_flush_gdn_h2d_done);
+            state_->flush_gdn_h2d_in_flight = false;
         }
         for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
             if (state_->prefill_tok_in_flight[i]) {

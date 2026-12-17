@@ -789,6 +789,35 @@ void test_bind_verify_proposal() {
     SEPPIA_TEST_CHECK(dev_bound.sparse_probs_dev == fake_sparse_probs);
 }
 
+void test_suffix_slot_forced_close_alignment() {
+    draft::SuffixSlotPool pool;
+    pool.init(4);
+
+    const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    pool.observe_slot(1, 0, prompt);
+    SEPPIA_TEST_EQ(pool.slot(1).size(), std::size_t{10});
+
+    const std::vector<int32_t> gen_step = {110};
+    pool.observe_slot(1, 10, gen_step);
+    SEPPIA_TEST_EQ(pool.slot(1).size(), std::size_t{11});
+
+    const std::vector<int32_t> forced_re_prefill = {110, 200, 201, 202, 203};
+    pool.observe_slot(1, 10, forced_re_prefill);
+    SEPPIA_TEST_EQ(pool.slot(1).size(), std::size_t{15});
+
+    const std::vector<int32_t> post_close = {10, 20, 30, 40, 50};
+    pool.observe_slot(1, 15, post_close);
+    SEPPIA_TEST_EQ(pool.slot(1).size(), std::size_t{20});
+
+    const std::vector<int32_t> query = {10, 20, 30, 40, 50};
+    const draft::SuffixMatch m = pool.slot(1).lookup(query);
+    SEPPIA_TEST_CHECK(m.count >= 4);
+    SEPPIA_TEST_EQ(m.tokens[0], 60);
+    SEPPIA_TEST_EQ(m.tokens[1], 70);
+    SEPPIA_TEST_EQ(m.tokens[2], 80);
+    SEPPIA_TEST_EQ(m.tokens[3], 90);
+}
+
 }  // namespace
 
 int main() {
@@ -798,6 +827,7 @@ int main() {
         test_wide_lookup_tier1_and_tier2();
         test_suffix_aimd();
         test_bind_verify_proposal();
+        test_suffix_slot_forced_close_alignment();
         test_tree_graft_topology();
         test_lookup_latency_budget();
         test_suffix_128k_append_lookup_budget();
