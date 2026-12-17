@@ -121,6 +121,42 @@ struct WideVerifyPolicy {
 static_assert(std::is_trivially_copyable_v<WideVerifyPolicy>);
 static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
 
+struct SoloConstraintGate {
+    bool constrain_round = false;
+    bool may_activate_wide = false;
+    bool may_activate_cascade = false;
+    bool may_activate_mega = false;
+    bool allow_wide = false;
+    bool allow_cascade = false;
+    bool allow_mega = false;
+    int rem_force = -1;
+    int rem_spec = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<SoloConstraintGate>);
+static_assert(!std::is_polymorphic_v<SoloConstraintGate>);
+
+inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* constraint, int rem_gen,
+                                                    int tree_m, int min_wide_draft_tokens,
+                                                    int cascade_bucket_rows) noexcept {
+    SoloConstraintGate g{};
+    g.rem_force = constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
+    g.rem_spec = (g.rem_force >= 0) ? std::min(rem_gen, g.rem_force) : rem_gen;
+    g.constrain_round = (constraint != nullptr && constraint->is_active());
+    if (g.constrain_round) return g;
+    g.may_activate_wide =
+        constraint != nullptr && constraint->may_activate_within(min_wide_draft_tokens);
+    g.may_activate_cascade =
+        constraint != nullptr &&
+        constraint->may_activate_within(std::max(1, cascade_bucket_rows - 1));
+    g.may_activate_mega =
+        constraint != nullptr && constraint->may_activate_within(std::max(1, tree_m - 1));
+    g.allow_wide = !g.may_activate_wide && g.rem_spec > min_wide_draft_tokens;
+    g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
+    g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
+    return g;
+}
+
 inline bool match_wide_slice(std::span<const int32_t> target_tokens,
                              std::span<const int32_t> batch_tokens, int off, int& acc_out,
                              int32_t& next_tok_out) noexcept {

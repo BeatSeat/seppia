@@ -2,8 +2,10 @@
 
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
+#include "seppia/weights.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -250,6 +252,18 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, bool can_s8tc
     const bool fits_cache =
         moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k);
     return is_prefill || !fits_cache || (tokens > k_max_decode_m && !can_s8tc && !can_nvfp4);
+}
+
+inline bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
+    return w.format == weights::DenseFormat::int8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 128 &&
+           w.rows >= 512 && w.cols >= 512 && (w.cols % 32) == 0 &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+}
+
+inline bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
+    return facts.cc_major >= 8 && can_prefill_native_int8(w, m);
 }
 
 }  // namespace seppia::models::qwen4

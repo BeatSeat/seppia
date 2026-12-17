@@ -104,14 +104,6 @@ bool hc_uses_norm_down_fp8(const HcWeights& hc, int tokens, int hidden, int hc_l
     return kernels_q4::supports_hc_norm_down_fp8(tokens, hidden, hc_lowrank, down_w, sep_inj);
 }
 
-bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
-    return w.format == weights::DenseFormat::int8 &&
-           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 128 &&
-           w.rows >= 512 && w.cols >= 512 && (w.cols % 32) == 0 &&
-           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
-}
-
 constexpr int k_hc_prefill_min_tokens = 64;
 
 struct HcPrefillPlan {
@@ -168,12 +160,6 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
     return plan;
 }
 
-bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    if (facts.cc_major < 8 || m < 128 || w.rows < 512 || (w.cols % 32) != 0) return false;
-    if (can_prefill_native_int8(w, m)) return true;
-    return !facts.has_fp8 && w.cols >= 1024 && can_prefill_quant_dense(w, m);
-}
-
 bool uses_direct_dense_path(const weights::Dense& w, int tokens, const gpu::Facts& facts,
                             const gpu::Paths& paths) noexcept {
     return kernels::dense::supports_bf16_row1_dot(w) ||
@@ -181,7 +167,6 @@ bool uses_direct_dense_path(const weights::Dense& w, int tokens, const gpu::Fact
            kernels::dense::supports_mx_mma(w, tokens, facts, paths) ||
            kernels::dense::supports_fp8_a16(w, tokens) || kernels::dense::supports_gemv(w, tokens);
 }
-
 bool is_par_dense_fmt(weights::DenseFormat f) noexcept {
     return f == weights::DenseFormat::fp8 || f == weights::DenseFormat::int8 ||
            f == weights::DenseFormat::bf16 || f == weights::DenseFormat::q5_k ||
@@ -1076,28 +1061,15 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
     } else if (use_prefill_w8a8(w, x.rows, cfg_.facts)) {
         auto sc = c.scope();
-        const bool is_native_i8 = can_prefill_native_int8(w, x.rows);
-        const bool unpack_native_i8 = is_native_i8 && x.rows >= 1024;
-        const bool zero_copy_w = is_native_i8 && !unpack_native_i8;
+        const bool unpack_native_i8 = x.rows >= 1024;
+        const bool zero_copy_w = !unpack_native_i8;
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&
                              !prefill_act->is_fp8 && !prefill_act->is_q8_small &&
                              prefill_act->rows == x.rows && prefill_act->cols == w.cols;
         auto w_i8 = zero_copy_w ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(w.rows, w.cols);
-        auto w_scales = is_native_i8 ? nn::Tensor<float>{} : c.alloc<float>(w.rows, 1);
         auto x_i8_local = reuse_x ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(x.rows, w.cols);
         auto x_scales_local = reuse_x ? nn::Tensor<float>{} : c.alloc<float>(x.rows, 1);
-        if (!is_native_i8) {
-            if (w.format == weights::DenseFormat::exl3) {
-                auto dq_sc = c.scope();
-                auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(w));
-                if (!c.is_measuring()) {
-                    kernels::dense::exl3_dequant_int8_rows(w, w_i8.data, w_scales.data, stage.data,
-                                                           stage.bytes, c.stream);
-                }
-            } else if (!c.is_measuring()) {
-                kernels::dense::dequant_int8_rows(w, w_i8.data, w_scales.data, c.stream);
-            }
-        } else if (unpack_native_i8 && !c.is_measuring()) {
+        if (unpack_native_i8 && !c.is_measuring()) {
             kernels::dense::unpack_int8_rows(w, w_i8.data, w.rows, c.stream);
         }
         if (c.is_measuring()) return;
@@ -1110,8 +1082,7 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         }
         kernels::dense::w8a8_gemm(
             {.x_i8 = x_q_ptr, .ldx = w.cols, .w_i8 = zero_copy_w ? w.data : w_i8.data,
-             .ldw = w.cols, .x_scales = x_s_ptr,
-             .w_scales = is_native_i8 ? static_cast<const float*>(w.scales) : w_scales.data,
+             .ldw = w.cols, .x_scales = x_s_ptr, .w_scales = static_cast<const float*>(w.scales),
              .y_bf16 = out.data, .ldy = w.rows, .m = x.rows, .n = w.rows, .k = w.cols,
              .w_sign_mag = zero_copy_w},
             cfg_.facts, c.stream);
