@@ -1674,6 +1674,144 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
     std::printf("PASS dflash2 adversarial -1/0x7FFFFFFF sentinel guards\n");
 }
 
+void verify_tree_spec_invariants(const seppia::kernels::TreeSpec& ts, int expected_nodes,
+                                 int32_t anchor) {
+    SEPPIA_TEST_EQ(ts.num_nodes, expected_nodes);
+    SEPPIA_TEST_CHECK(ts.num_nodes >= 1 && ts.num_nodes <= seppia::kernels::k_max_tree_nodes);
+    SEPPIA_TEST_EQ(ts.tokens[0], anchor);
+    SEPPIA_TEST_EQ(ts.parent[0], int8_t{-1});
+    SEPPIA_TEST_EQ(ts.depth[0], int8_t{0});
+    SEPPIA_TEST_EQ(ts.attn_mask[0], uint8_t{1u});
+
+    std::array<uint8_t, seppia::kernels::k_max_tree_nodes> expected_child_mask{};
+    for (int i = 1; i < ts.num_nodes; ++i) {
+        const int par = static_cast<int>(ts.parent[i]);
+        SEPPIA_TEST_CHECK(par >= 0 && par < i);
+        SEPPIA_TEST_EQ(static_cast<int>(ts.depth[i]), static_cast<int>(ts.depth[par]) + 1);
+        SEPPIA_TEST_EQ(ts.attn_mask[i], static_cast<uint8_t>(ts.attn_mask[par] | (1u << i)));
+        expected_child_mask[static_cast<std::size_t>(par)] |= static_cast<uint8_t>(1u << i);
+        for (int j = 1; j < i; ++j) {
+            if (ts.parent[j] == ts.parent[i]) {
+                SEPPIA_TEST_CHECK(ts.tokens[j] != ts.tokens[i]);
+            }
+        }
+        SEPPIA_TEST_CHECK(ts.load_slot[i] < seppia::kernels::k_max_tree_stack);
+        SEPPIA_TEST_CHECK(ts.save_slot[i] < seppia::kernels::k_max_tree_stack);
+    }
+    for (int i = 0; i < ts.num_nodes; ++i) {
+        SEPPIA_TEST_EQ(ts.child_mask[i], expected_child_mask[static_cast<std::size_t>(i)]);
+    }
+}
+
+void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
+    constexpr int k_slots = 7;
+    constexpr int k_top_k = 16;
+    constexpr int k_rank = 64;
+    constexpr int k_vocab = 256;
+    constexpr int32_t k_anchor = 13;
+
+    std::vector<int32_t> cand_ids(k_slots * k_top_k);
+    std::vector<float> unary(k_slots * k_top_k, 0.0f);
+    for (int s = 0; s < k_slots; ++s) {
+        for (int c = 0; c < k_top_k; ++c) {
+            cand_ids[static_cast<std::size_t>(s * k_top_k + c)] = 20 + s * k_top_k + c;
+        }
+        unary[static_cast<std::size_t>(s * k_top_k + 0)] = 2.5f;
+        unary[static_cast<std::size_t>(s * k_top_k + 1)] = 1.6f;
+        unary[static_cast<std::size_t>(s * k_top_k + 2)] = 1.0f;
+    }
+
+    DeviceArray<int32_t> cand_dev(cand_ids);
+    DeviceArray<float> u_dev(unary);
+    DeviceArray<uint16_t> h_dev(std::vector<uint16_t>(k_slots * k_rank, 0u));
+    DeviceArray<uint16_t> pred_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
+    DeviceArray<uint16_t> succ_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
+    const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+    const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+
+    DeviceArray<DeviceParams> p_dev(1);
+    auto run_with_hint = [&](const SuffixHint& hint) {
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 4096, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 7ULL, 1.25f, 0.95f, 4, hint, 0,
+                                     k_vocab);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                        p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get());
+        ctx.sync();
+        return p_dev.download()[0];
+    };
+
+    const std::array<int32_t, k_slots> oov_suf{220, 221, 222, 223, 224, 225, 226};
+
+    {
+        SuffixHint weak{};
+        weak.match_len = 5;
+        weak.count = k_slots;
+        for (int i = 0; i < k_slots; ++i) weak.tokens[i] = oov_suf[static_cast<std::size_t>(i)];
+        const DeviceParams out = run_with_hint(weak);
+        verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+        for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
+            SEPPIA_TEST_CHECK(out.tree_spec.tokens[i] != oov_suf[0]);
+        }
+    }
+
+    for (const int ml : {6, 8, 11}) {
+        SuffixHint hint{};
+        hint.match_len = ml;
+        hint.count = k_slots;
+        for (int i = 0; i < k_slots; ++i) hint.tokens[i] = oov_suf[static_cast<std::size_t>(i)];
+        const DeviceParams out = run_with_hint(hint);
+        verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+
+        int cur = 0;
+        int matched_depth = 0;
+        for (int d = 0; d < k_slots; ++d) {
+            int next_node = -1;
+            for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
+                if (static_cast<int>(out.tree_spec.parent[i]) == cur &&
+                    out.tree_spec.tokens[i] == oov_suf[static_cast<std::size_t>(d)]) {
+                    next_node = i;
+                    break;
+                }
+            }
+            if (next_node < 0) break;
+            cur = next_node;
+            ++matched_depth;
+        }
+        SEPPIA_TEST_CHECK(matched_depth >= 2);
+        bool has_dflash_child = false;
+        for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
+            if (out.tree_spec.parent[i] == 0 && out.tree_spec.tokens[i] == cand_ids[0]) {
+                has_dflash_child = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(has_dflash_child);
+    }
+
+    {
+        SuffixHint in_topk{};
+        in_topk.match_len = 8;
+        in_topk.count = 4;
+        for (int i = 0; i < 4; ++i) {
+            in_topk.tokens[i] = cand_ids[static_cast<std::size_t>(i * k_top_k + 2)];
+        }
+        const DeviceParams out = run_with_hint(in_topk);
+        verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+        bool found_boosted = false;
+        for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
+            if (out.tree_spec.parent[i] == 0 && out.tree_spec.tokens[i] == in_topk.tokens[0]) {
+                found_boosted = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(found_boosted);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1701,6 +1839,7 @@ int main() {
         test_compact_q4_vram_reserve_and_tiers(ctx);
         test_boot_graph_warm_budget_and_clean_state(ctx);
         test_selector_tree_meta_evict_and_rope_offset(ctx);
+        test_selector_tree_suffix_hint_graft(ctx);
         test_fused_norm_rope_and_conv(ctx);
         test_adversarial_sentinel_guards(ctx);
     });
