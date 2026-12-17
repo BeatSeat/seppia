@@ -107,6 +107,39 @@ uint64_t KvPool::find_tier_entry_id(std::span<const int32_t> prefix_tokens,
     return (matched_pages == need_pages) ? store_id : 0;
 }
 
+int32_t KvPool::find_checkpoint_slot(std::span<const int32_t> prefix_tokens,
+                                     std::span<const tier::ImageDigest> images,
+                                     uint64_t tenant_ns) const noexcept {
+    std::lock_guard lock(mu_);
+    const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
+    if (cfg_.isolation == tier::CacheIsolation::off || prefix_len == 0 ||
+        (prefix_len % cfg_.page_tokens) != 0) {
+        return -1;
+    }
+    const uint64_t eff_tenant = effective_tenant(tenant_ns);
+    const int32_t total_pages = prefix_len / cfg_.page_tokens;
+    int32_t cur = 0;
+    uint64_t cur_hash = 0;
+    int32_t page_idx = 0;
+    while (page_idx < total_pages) {
+        const int32_t tok_off = page_idx * cfg_.page_tokens;
+        const int32_t child_id =
+            find_child_at_page_locked(cur, cur_hash, eff_tenant, tok_off, prefix_tokens, images);
+        if (child_id == k_invalid_node) return -1;
+        const RadixNode& child = nodes_[static_cast<std::size_t>(child_id)];
+        const int32_t child_pages = static_cast<int32_t>(child.pages.size());
+        if (child_pages > total_pages - page_idx ||
+            match_edge_pages_locked(child, tok_off, child_pages, prefix_tokens, images) <
+                child_pages) {
+            return -1;
+        }
+        page_idx += child_pages;
+        cur = child_id;
+        cur_hash = child.page_chain_hashes.back();
+    }
+    return nodes_[static_cast<std::size_t>(cur)].checkpoint_slot;
+}
+
 void KvPool::detach_tier_entry(uint64_t tier_store_id) {
     if (tier_store_id == 0) return;
     std::lock_guard lock(mu_);
