@@ -511,6 +511,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/gqa_prefill.cu
     src/kernels/attn/gqa_prefill_seal.cu
     src/kernels/attn/gqa_prefill_sparse.cu
+    src/kernels/attn/gqa_prefill_sparse_120a.cu
     src/kernels/attn/mla_decode.cu
     src/kernels/attn/mla_pack.cu
     src/kernels/attn/mla_prefill.cu

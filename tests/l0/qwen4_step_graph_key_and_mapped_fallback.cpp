@@ -258,9 +258,6 @@ bool test_qsa_direct_kv_int8_parity(const GpuContext& ctx) {
     DeviceArray<uint16_t> d_v_ref(static_cast<std::size_t>(k_tokens) * k_kv_heads * k_d);
     DeviceArray<uint16_t> d_q_dir(static_cast<std::size_t>(k_tokens) * k_q_heads * k_d);
 
-    const std::size_t k_pb = attn::gqa_k_bytes(kv::Format::int8, attn::k_kv_page_tokens, k_kv_heads, k_d);
-    const std::size_t v_pb = attn::gqa_v_bytes(kv::Format::int8, attn::k_kv_page_tokens, k_kv_heads, k_d);
-    const std::size_t a_pb = attn::gqa_aux_bytes(kv::Format::int8, attn::k_kv_page_tokens, k_kv_heads, k_d);
     const int64_t pos0 = 13;
     std::vector<int32_t> h_bt(k_max_pages, -1);
     for (int p = 0; p < k_max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_max_pages - 1 - p;
@@ -268,137 +265,143 @@ bool test_qsa_direct_kv_int8_parity(const GpuContext& ctx) {
     DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
 
     bool ok = true;
-    for (bool paged : {false, true}) {
-        DeviceArray<uint8_t> kc_ref(k_max_pages * k_pb), vc_ref(k_max_pages * v_pb),
-            ac_ref(k_max_pages * a_pb);
-        DeviceArray<uint8_t> kc_dir(k_max_pages * k_pb), vc_dir(k_max_pages * v_pb),
-            ac_dir(k_max_pages * a_pb);
-        kc_ref.zero(); vc_ref.zero(); ac_ref.zero();
-        kc_dir.zero(); vc_dir.zero(); ac_dir.zero();
+    for (kv::Format fmt : {kv::Format::int8, kv::Format::fp8}) {
+        const std::size_t k_pb = attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t v_pb = attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t a_pb = attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        for (bool paged : {false, true}) {
+            DeviceArray<uint8_t> kc_ref(k_max_pages * k_pb), vc_ref(k_max_pages * v_pb),
+                ac_ref(k_max_pages * a_pb);
+            DeviceArray<uint8_t> kc_dir(k_max_pages * k_pb), vc_dir(k_max_pages * v_pb),
+                ac_dir(k_max_pages * a_pb);
+            kc_ref.zero(ctx.stream.get()); vc_ref.zero(ctx.stream.get()); ac_ref.zero(ctx.stream.get());
+            kc_dir.zero(ctx.stream.get()); vc_dir.zero(ctx.stream.get()); ac_dir.zero(ctx.stream.get());
 
-        q4k::qsa_qkv_prep_bf16(
+            q4k::qsa_qkv_prep_bf16(
+                reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
+                reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
+                reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(),
+                d_kw.get(), reinterpret_cast<__nv_bfloat16*>(d_q_ref.get()),
+                reinterpret_cast<__nv_bfloat16*>(d_k_ref.get()),
+                reinterpret_cast<__nv_bfloat16*>(d_v_ref.get()), k_tokens, k_q_heads, k_kv_heads,
+                k_d, k_rot, k_eps, k_theta, 0, d_pos.get(), true, ctx.stream.get());
+            attn::GqaPackKv pk{};
+            pk.format = fmt;
+            pk.k = d_k_ref.get();
+            pk.v = d_v_ref.get();
+            pk.tokens = k_tokens;
+            pk.pos_dev = d_pos.get();
+            pk.k_cache = kc_ref.get();
+            pk.v_cache = vc_ref.get();
+            pk.aux_cache = ac_ref.get();
+            pk.block_table = paged ? d_bt.get() : nullptr;
+            pk.max_pages = paged ? k_max_pages : 0;
+            pk.shape = shape;
+            attn::gqa_pack_kv(pk, ctx.stream.get());
+
+            q4k::QsaDirectKvStore store{};
+            store.k_cache = kc_dir.get();
+            store.v_cache = vc_dir.get();
+            store.aux_cache = ac_dir.get();
+            store.kv_fmt = fmt;
+            store.kv_pos_dev = d_pos.get();
+            store.block_tables = paged ? d_bt.get() : nullptr;
+            store.max_pages_per_slot = paged ? k_max_pages : 0;
+            store.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+            store.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+            store.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+            q4k::qsa_qkv_prep_bf16(
+                reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
+                reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
+                reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(),
+                d_kw.get(), reinterpret_cast<__nv_bfloat16*>(d_q_dir.get()), nullptr, nullptr,
+                k_tokens, k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta, 0, d_pos.get(), true,
+                ctx.stream.get(), nullptr, &store);
+            ctx.sync();
+
+            ok &= (d_q_dir.download() == d_q_ref.download());
+            ok &= (kc_dir.download() == kc_ref.download());
+            ok &= (vc_dir.download() == vc_ref.download());
+            ok &= (ac_dir.download() == ac_ref.download());
+        }
+
+        constexpr int k_slots = 4;
+        constexpr int k_pages_per_slot = 4;
+        constexpr int k_total_pages = k_slots * k_pages_per_slot;
+        std::vector<kernels::SlotInput> h_slots(k_slots);
+        h_slots[0] = {.slot_id = 0, .seq_tokens = 14, .draft_tokens = 2, .offset_rows = 0};
+        h_slots[1] = {.slot_id = 1, .seq_tokens = 30, .draft_tokens = 1, .offset_rows = 3};
+        h_slots[2] = {.slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = 5};
+        h_slots[3] = {.slot_id = 3, .seq_tokens = 15, .draft_tokens = 2, .offset_rows = 5};
+        DeviceArray<kernels::SlotInput> d_slots(h_slots);
+        std::vector<int32_t> h_sbt(k_slots * k_pages_per_slot, -1);
+        for (int s = 0; s < k_slots; ++s) {
+            for (int p = 0; p < k_pages_per_slot; ++p) {
+                h_sbt[static_cast<std::size_t>(s * k_pages_per_slot + p)] =
+                    k_total_pages - 1 - (s * k_pages_per_slot + p);
+            }
+        }
+        DeviceArray<int32_t> d_sbt(h_sbt);
+        DeviceArray<uint8_t> skc_ref(k_total_pages * k_pb), svc_ref(k_total_pages * v_pb),
+            sac_ref(k_total_pages * a_pb);
+        DeviceArray<uint8_t> skc_dir(k_total_pages * k_pb), svc_dir(k_total_pages * v_pb),
+            sac_dir(k_total_pages * a_pb);
+        skc_ref.zero(ctx.stream.get()); svc_ref.zero(ctx.stream.get()); sac_ref.zero(ctx.stream.get());
+        skc_dir.zero(ctx.stream.get()); svc_dir.zero(ctx.stream.get()); sac_dir.zero(ctx.stream.get());
+        d_q_ref.zero(ctx.stream.get()); d_q_dir.zero(ctx.stream.get());
+        d_k_ref.zero(ctx.stream.get()); d_v_ref.zero(ctx.stream.get());
+
+        q4k::qsa_qkv_prep_slots_bf16(
             reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
             reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
             reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(),
             d_kw.get(), reinterpret_cast<__nv_bfloat16*>(d_q_ref.get()),
             reinterpret_cast<__nv_bfloat16*>(d_k_ref.get()),
-            reinterpret_cast<__nv_bfloat16*>(d_v_ref.get()), k_tokens, k_q_heads, k_kv_heads, k_d,
-            k_rot, k_eps, k_theta, 0, d_pos.get(), true, ctx.stream.get());
-        attn::GqaPackKv pk{};
-        pk.format = kv::Format::int8;
-        pk.k = d_k_ref.get();
-        pk.v = d_v_ref.get();
-        pk.tokens = k_tokens;
-        pk.pos_dev = d_pos.get();
-        pk.k_cache = kc_ref.get();
-        pk.v_cache = vc_ref.get();
-        pk.aux_cache = ac_ref.get();
-        pk.block_table = paged ? d_bt.get() : nullptr;
-        pk.max_pages = paged ? k_max_pages : 0;
-        pk.shape = shape;
-        attn::gqa_pack_kv(pk, ctx.stream.get());
+            reinterpret_cast<__nv_bfloat16*>(d_v_ref.get()), d_slots.get(), k_slots, k_tokens,
+            k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta, true, ctx.stream.get());
+        attn::GqaPackKvSlots pks{};
+        pks.format = fmt;
+        pks.k = d_k_ref.get();
+        pks.v = d_v_ref.get();
+        pks.slots_dev = d_slots.get();
+        pks.bucket_slots = k_slots;
+        pks.max_rows = k_tokens;
+        pks.block_tables = d_sbt.get();
+        pks.max_pages_per_slot = k_pages_per_slot;
+        pks.k_cache = skc_ref.get();
+        pks.v_cache = svc_ref.get();
+        pks.aux_cache = sac_ref.get();
+        pks.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+        pks.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+        pks.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+        pks.shape = shape;
+        attn::gqa_pack_kv_slots(pks, ctx.stream.get());
 
-        q4k::QsaDirectKvStore store{};
-        store.k_cache = kc_dir.get();
-        store.v_cache = vc_dir.get();
-        store.aux_cache = ac_dir.get();
-        store.kv_fmt = kv::Format::int8;
-        store.kv_pos_dev = d_pos.get();
-        store.block_tables = paged ? d_bt.get() : nullptr;
-        store.max_pages_per_slot = paged ? k_max_pages : 0;
-        store.k_page_stride_bytes = static_cast<int64_t>(k_pb);
-        store.v_page_stride_bytes = static_cast<int64_t>(v_pb);
-        store.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-        q4k::qsa_qkv_prep_bf16(
+        q4k::QsaDirectKvStore sstore{};
+        sstore.k_cache = skc_dir.get();
+        sstore.v_cache = svc_dir.get();
+        sstore.aux_cache = sac_dir.get();
+        sstore.kv_fmt = fmt;
+        sstore.block_tables = d_sbt.get();
+        sstore.max_pages_per_slot = k_pages_per_slot;
+        sstore.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+        sstore.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+        sstore.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+        q4k::qsa_qkv_prep_slots_bf16(
             reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
             reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
             reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(),
-            d_kw.get(), reinterpret_cast<__nv_bfloat16*>(d_q_dir.get()), nullptr, nullptr, k_tokens,
-            k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta, 0, d_pos.get(), true,
-            ctx.stream.get(), nullptr, &store);
+            d_kw.get(), reinterpret_cast<__nv_bfloat16*>(d_q_dir.get()), nullptr, nullptr,
+            d_slots.get(), k_slots, k_tokens, k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta,
+            true, ctx.stream.get(), &sstore);
         ctx.sync();
 
         ok &= (d_q_dir.download() == d_q_ref.download());
-        ok &= (kc_dir.download() == kc_ref.download());
-        ok &= (vc_dir.download() == vc_ref.download());
-        ok &= (ac_dir.download() == ac_ref.download());
+        ok &= (skc_dir.download() == skc_ref.download());
+        ok &= (svc_dir.download() == svc_ref.download());
+        ok &= (sac_dir.download() == sac_ref.download());
     }
-
-    constexpr int k_slots = 4;
-    constexpr int k_pages_per_slot = 4;
-    constexpr int k_total_pages = k_slots * k_pages_per_slot;
-    std::vector<kernels::SlotInput> h_slots(k_slots);
-    h_slots[0] = {.slot_id = 0, .seq_tokens = 14, .draft_tokens = 2, .offset_rows = 0};
-    h_slots[1] = {.slot_id = 1, .seq_tokens = 30, .draft_tokens = 1, .offset_rows = 3};
-    h_slots[2] = {.slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = 5};
-    h_slots[3] = {.slot_id = 3, .seq_tokens = 15, .draft_tokens = 2, .offset_rows = 5};
-    DeviceArray<kernels::SlotInput> d_slots(h_slots);
-    std::vector<int32_t> h_sbt(k_slots * k_pages_per_slot, -1);
-    for (int s = 0; s < k_slots; ++s) {
-        for (int p = 0; p < k_pages_per_slot; ++p) {
-            h_sbt[static_cast<std::size_t>(s * k_pages_per_slot + p)] =
-                k_total_pages - 1 - (s * k_pages_per_slot + p);
-        }
-    }
-    DeviceArray<int32_t> d_sbt(h_sbt);
-    DeviceArray<uint8_t> skc_ref(k_total_pages * k_pb), svc_ref(k_total_pages * v_pb),
-        sac_ref(k_total_pages * a_pb);
-    DeviceArray<uint8_t> skc_dir(k_total_pages * k_pb), svc_dir(k_total_pages * v_pb),
-        sac_dir(k_total_pages * a_pb);
-    skc_ref.zero(); svc_ref.zero(); sac_ref.zero();
-    skc_dir.zero(); svc_dir.zero(); sac_dir.zero();
-    d_q_ref.zero(); d_q_dir.zero(); d_k_ref.zero(); d_v_ref.zero();
-
-    q4k::qsa_qkv_prep_slots_bf16(
-        reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
-        reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
-        reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(), d_kw.get(),
-        reinterpret_cast<__nv_bfloat16*>(d_q_ref.get()),
-        reinterpret_cast<__nv_bfloat16*>(d_k_ref.get()),
-        reinterpret_cast<__nv_bfloat16*>(d_v_ref.get()), d_slots.get(), k_slots, k_tokens,
-        k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta, true, ctx.stream.get());
-    attn::GqaPackKvSlots pks{};
-    pks.format = kv::Format::int8;
-    pks.k = d_k_ref.get();
-    pks.v = d_v_ref.get();
-    pks.slots_dev = d_slots.get();
-    pks.bucket_slots = k_slots;
-    pks.max_rows = k_tokens;
-    pks.block_tables = d_sbt.get();
-    pks.max_pages_per_slot = k_pages_per_slot;
-    pks.k_cache = skc_ref.get();
-    pks.v_cache = svc_ref.get();
-    pks.aux_cache = sac_ref.get();
-    pks.k_page_stride_bytes = static_cast<int64_t>(k_pb);
-    pks.v_page_stride_bytes = static_cast<int64_t>(v_pb);
-    pks.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-    pks.shape = shape;
-    attn::gqa_pack_kv_slots(pks, ctx.stream.get());
-
-    q4k::QsaDirectKvStore sstore{};
-    sstore.k_cache = skc_dir.get();
-    sstore.v_cache = svc_dir.get();
-    sstore.aux_cache = sac_dir.get();
-    sstore.kv_fmt = kv::Format::int8;
-    sstore.block_tables = d_sbt.get();
-    sstore.max_pages_per_slot = k_pages_per_slot;
-    sstore.k_page_stride_bytes = static_cast<int64_t>(k_pb);
-    sstore.v_page_stride_bytes = static_cast<int64_t>(v_pb);
-    sstore.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-    q4k::qsa_qkv_prep_slots_bf16(
-        reinterpret_cast<const __nv_bfloat16*>(d_qg.get()), k_q_heads * 2 * k_d,
-        reinterpret_cast<const __nv_bfloat16*>(d_k.get()), k_kv_heads * k_d,
-        reinterpret_cast<const __nv_bfloat16*>(d_v.get()), k_kv_heads * k_d, d_qw.get(), d_kw.get(),
-        reinterpret_cast<__nv_bfloat16*>(d_q_dir.get()), nullptr, nullptr, d_slots.get(), k_slots,
-        k_tokens, k_q_heads, k_kv_heads, k_d, k_rot, k_eps, k_theta, true, ctx.stream.get(),
-        &sstore);
-    ctx.sync();
-
-    ok &= (d_q_dir.download() == d_q_ref.download());
-    ok &= (skc_dir.download() == skc_ref.download());
-    ok &= (svc_dir.download() == svc_ref.download());
-    ok &= (sac_dir.download() == sac_ref.download());
-    std::printf("%s qsa_direct_kv_int8_parity (solo contig+paged + batch slots bit-exact)\n",
+    std::printf("%s qsa_direct_kv_int8_fp8_parity (solo contig+paged + batch slots bit-exact)\n",
                 ok ? "PASS" : "FAIL");
     return ok;
 }

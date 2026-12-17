@@ -18,6 +18,7 @@ inline constexpr int k_gqa_i8_group = 32;
 inline constexpr int k_gqa_i8_groups = k_gqa_head_dim / k_gqa_i8_group;
 inline constexpr std::size_t k_gqa_i8_aux_token_bytes =
     static_cast<std::size_t>(2 * k_gqa_i8_groups) * sizeof(uint16_t);
+inline constexpr std::size_t k_gqa_fp8_aux_token_bytes = 2 * sizeof(float);
 inline constexpr int k_gqa_seal_halves = 2;
 inline constexpr int k_gqa_max_splits = 128;
 inline constexpr int k_qsa_head_dim = 128;
@@ -85,6 +86,8 @@ constexpr std::size_t gqa_i8_aux_token_bytes(int head_dim = k_gqa_head_dim) noex
     if (head_dim <= 0 || (head_dim % k_gqa_i8_group) != 0) return 0;
     return static_cast<std::size_t>(2 * (head_dim / k_gqa_i8_group)) * sizeof(uint16_t);
 }
+
+constexpr std::size_t gqa_fp8_aux_token_bytes() noexcept { return k_gqa_fp8_aux_token_bytes; }
 
 constexpr bool gqa_supports_kv_format(kv::Format fmt) noexcept {
     switch (fmt) {
@@ -165,8 +168,10 @@ constexpr std::size_t gqa_aux_bytes(kv::Format fmt, int tokens, int kv_heads,
     if (tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return 0;
     switch (fmt) {
         case kv::Format::bf16:
-        case kv::Format::fp8:
             return 0;
+        case kv::Format::fp8:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   k_gqa_fp8_aux_token_bytes;
         case kv::Format::int8:
             return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
                    gqa_i8_aux_token_bytes(head_dim);

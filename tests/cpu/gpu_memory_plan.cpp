@@ -669,9 +669,9 @@ void test_probe_footprint_and_cli_plan() {
     const std::size_t fp8_b = fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page;
     const std::size_t i8_b = fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page;
     SEPPIA_TEST_EQ(i8_b - fp8_b, static_cast<std::size_t>(det_q4.config.effective_full_visits()) * 16 *
-                                     det_q4.config.kv_heads * 32);
+                                     det_q4.config.kv_heads * (32 - 8));
     SEPPIA_TEST_EQ(fp8_b, static_cast<std::size_t>(det_q4.config.effective_full_visits()) *
-                              (16 * det_q4.config.kv_heads * det_q4.config.head_dim * 2 + 4 * 128));
+                              (16 * det_q4.config.kv_heads * (det_q4.config.head_dim * 2 + 8) + 4 * 128));
     for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
                            kv::Format::tq3}) {
         SEPPIA_TEST_EQ(fp_q4.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page,

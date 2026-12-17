@@ -252,8 +252,8 @@ constexpr int k_min_qsa_sel_slice = 16;
 
 std::size_t qsa_select_ws_bytes(int tokens, int blocks, std::size_t l2_bytes = 0) noexcept {
     const std::size_t cap_bytes =
-        l2_bytes > 0 ? std::clamp(l2_bytes / 2u, std::size_t{24} << 20, std::size_t{64} << 20)
-                     : (std::size_t{32} << 20);
+        l2_bytes > 0 ? std::clamp(l2_bytes, std::size_t{32} << 20, std::size_t{128} << 20)
+                     : (std::size_t{64} << 20);
     const std::size_t full_b = kernels::attn::qsa_index_select_scratch_bytes(tokens, blocks);
     const std::size_t min_b =
         kernels::attn::qsa_index_select_scratch_bytes(std::min(tokens, k_min_qsa_sel_slice), blocks);

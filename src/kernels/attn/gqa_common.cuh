@@ -268,18 +268,97 @@ __device__ __forceinline__ void gqa_tc_store_i8x16_f16(uint16_t* dst, int row, i
         gqa_i8_lo_f16x2_scaled(u3, sc2), gqa_i8_hi_f16x2_scaled(u3, sc2));
 }
 
+__device__ __forceinline__ float gqa_fp8_scale_f32(float amax) {
+    return (amax > 0.0f && isfinite(amax)) ? (amax * (1.0f / 448.0f)) : 0.0f;
+}
+
+__device__ __forceinline__ float gqa_fp8_inv_scale(float scale) {
+    return (scale > 1e-37f) ? __fdividef(1.0f, scale) : 0.0f;
+}
+
+template <int k_n_threads>
+__device__ __forceinline__ void gqa_fp8_store_block(float x, int tid, int head_dim,
+                                                    float* smem_warp_max,
+                                                    uint8_t* __restrict__ dst_fp8,
+                                                    float* __restrict__ dst_scale) {
+    constexpr int k_warps = k_n_threads >> 5;
+    float a = (tid < head_dim) ? fabsf(x) : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, off));
+    }
+    if ((tid & 31) == 0) smem_warp_max[tid >> 5] = a;
+    __syncthreads();
+    if (tid < 32) {
+        float amax = (tid < k_warps) ? smem_warp_max[tid] : 0.0f;
+#pragma unroll
+        for (int off = k_warps >> 1; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        if (tid == 0) smem_warp_max[0] = amax;
+    }
+    __syncthreads();
+    const float sc = gqa_fp8_scale_f32(smem_warp_max[0]);
+    const float inv = gqa_fp8_inv_scale(sc);
+    if (tid < head_dim) dst_fp8[tid] = fp8x::f32_to_e4m3(x * inv);
+    if (tid == 0) *dst_scale = sc;
+}
+
+__device__ __forceinline__ void gqa_fp8_pack_warp_token(const uint16_t* __restrict__ k_src,
+                                                        const uint16_t* __restrict__ v_src,
+                                                        int lane, uint8_t* __restrict__ k_dst,
+                                                        uint8_t* __restrict__ v_dst,
+                                                        float2* __restrict__ aux_dst) {
+    float k0[4], k1[4], v0[4], v1[4];
+    load_bf16x4(k_src + 4 * lane, k0);
+    load_bf16x4(k_src + 128 + 4 * lane, k1);
+    load_bf16x4(v_src + 4 * lane, v0);
+    load_bf16x4(v_src + 128 + 4 * lane, v1);
+
+    float km = fmaxf(fmaxf(fmaxf(fabsf(k0[0]), fabsf(k0[1])), fmaxf(fabsf(k0[2]), fabsf(k0[3]))),
+                     fmaxf(fmaxf(fabsf(k1[0]), fabsf(k1[1])), fmaxf(fabsf(k1[2]), fabsf(k1[3]))));
+    float vm = fmaxf(fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))),
+                     fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        km = fmaxf(km, __shfl_xor_sync(0xFFFFFFFFu, km, off));
+        vm = fmaxf(vm, __shfl_xor_sync(0xFFFFFFFFu, vm, off));
+    }
+    const float ksc = gqa_fp8_scale_f32(km);
+    const float vsc = gqa_fp8_scale_f32(vm);
+    const float ik = gqa_fp8_inv_scale(ksc);
+    const float iv = gqa_fp8_inv_scale(vsc);
+
+    *reinterpret_cast<uint32_t*>(k_dst + 4 * lane) =
+        fp8x::f32x4_to_e4m3x4(k0[0] * ik, k0[1] * ik, k0[2] * ik, k0[3] * ik);
+    *reinterpret_cast<uint32_t*>(k_dst + 128 + 4 * lane) =
+        fp8x::f32x4_to_e4m3x4(k1[0] * ik, k1[1] * ik, k1[2] * ik, k1[3] * ik);
+    *reinterpret_cast<uint32_t*>(v_dst + 4 * lane) =
+        fp8x::f32x4_to_e4m3x4(v0[0] * iv, v0[1] * iv, v0[2] * iv, v0[3] * iv);
+    *reinterpret_cast<uint32_t*>(v_dst + 128 + 4 * lane) =
+        fp8x::f32x4_to_e4m3x4(v1[0] * iv, v1[1] * iv, v1[2] * iv, v1[3] * iv);
+    if (lane == 0) *aux_dst = make_float2(ksc, vsc);
+}
+
+__device__ __forceinline__ uint32_t gqa_fp8x2_to_f16x2_scaled(uint32_t pair, __half2 sc2) {
+    const uint32_t h = fp8x::e4m3x2_to_f16x2(pair);
+    const __half2 prod = __hmul2(*reinterpret_cast<const __half2*>(&h), sc2);
+    return *reinterpret_cast<const uint32_t*>(&prod);
+}
+
 __device__ __forceinline__ void gqa_tc_store_fp8x16_f16(uint16_t* dst, int row, int c,
-                                                        const uint4& raw) {
+                                                        const uint4& raw, float scale_f) {
+    const __half2 sc2 = __float2half2_rn(fminf(scale_f, 146.0f));
     *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c)) =
-        make_uint4(fp8x::e4m3x2_to_f16x2(raw.x & 0xFFFFu),
-                   fp8x::e4m3x2_to_f16x2(raw.x >> 16),
-                   fp8x::e4m3x2_to_f16x2(raw.y & 0xFFFFu),
-                   fp8x::e4m3x2_to_f16x2(raw.y >> 16));
+        make_uint4(gqa_fp8x2_to_f16x2_scaled(raw.x & 0xFFFFu, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.x >> 16, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.y & 0xFFFFu, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.y >> 16, sc2));
     *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c + 1)) =
-        make_uint4(fp8x::e4m3x2_to_f16x2(raw.z & 0xFFFFu),
-                   fp8x::e4m3x2_to_f16x2(raw.z >> 16),
-                   fp8x::e4m3x2_to_f16x2(raw.w & 0xFFFFu),
-                   fp8x::e4m3x2_to_f16x2(raw.w >> 16));
+        make_uint4(gqa_fp8x2_to_f16x2_scaled(raw.z & 0xFFFFu, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.z >> 16, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.w & 0xFFFFu, sc2),
+                   gqa_fp8x2_to_f16x2_scaled(raw.w >> 16, sc2));
 }
 
 template <class Tag, bool IsV>
@@ -359,14 +438,22 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
         load_bf16x4(vc + 128 + 4 * lane, v1);
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
         const int ptok = gqa_map_tok(block_table, max_pages, tok);
-        const std::size_t base =
-            (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d;
+        const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+        const std::size_t base = tok_h * k_gqa_d;
         const auto* const kc = static_cast<const uint8_t*>(k_cache) + base;
         const auto* const vc = static_cast<const uint8_t*>(v_cache) + base;
+        const float2 sc = __ldg(static_cast<const float2*>(aux_cache) + tok_h);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(kc + 4 * lane), k0);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(kc + 128 + 4 * lane), k1);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(vc + 4 * lane), v0);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(vc + 128 + 4 * lane), v1);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            k0[e] *= sc.x;
+            k1[e] *= sc.x;
+            v0[e] *= sc.y;
+            v1[e] *= sc.y;
+        }
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
         const int ptok = gqa_map_tok(block_table, max_pages, tok);
         const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;

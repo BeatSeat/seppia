@@ -412,8 +412,8 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     } else {
         SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr,
                      "gqa_decode: null kv cache");
-        if (args.format == kv::Format::int8) {
-            SEPPIA_CHECK(args.aux_cache != nullptr, "gqa_decode: null int8 aux cache");
+        if (args.format == kv::Format::fp8 || args.format == kv::Format::int8) {
+            SEPPIA_CHECK(args.aux_cache != nullptr, "gqa_decode: null aux cache");
         }
     }
 
