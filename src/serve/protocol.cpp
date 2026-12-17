@@ -412,7 +412,7 @@ int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_bu
     if (explicit_budget.has_value()) {
         return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
     }
-    if (reserve_tokens > 0 && max_new_tokens >= 2) {
+    if (reserve_tokens > 0 && max_new_tokens > reserve_tokens) {
         const int min_res = std::min(64, max_new_tokens / 2);
         const int eff_reserve = std::min(reserve_tokens, std::max(min_res, max_new_tokens / 3));
         return max_new_tokens - eff_reserve;

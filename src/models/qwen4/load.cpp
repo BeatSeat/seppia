@@ -2988,9 +2988,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
                 lw.qsa.k_norm = ld.norm_f32(gp + "attn_k_norm.weight", head_dim, false);
-                lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden);
-                lw.qsa.idx_k =
-                    ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden);
+                lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden,
+                                        weights::DenseFormat::bf16);
+                lw.qsa.idx_k = ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden,
+                                        weights::DenseFormat::bf16);
                 lw.qsa.idx_q_norm = ld.norm_f32(gp + "indexer.q_norm.weight", idx_hd, false);
                 lw.qsa.idx_k_norm = ld.norm_f32(gp + "indexer.k_norm.weight", idx_hd, false);
             } else {
@@ -3022,7 +3023,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.qsa.q_norm = ld.norm_f32(ap + "q_norm.weight", head_dim, true);
                 lw.qsa.k_norm = ld.norm_f32(ap + "k_norm.weight", head_dim, true);
                 lw.qsa.idx_qk = ld.dense(ap + "indexer.index_qk_proj.weight",
-                                         (idx_q_heads + idx_kv_heads) * idx_hd, hidden);
+                                         (idx_q_heads + idx_kv_heads) * idx_hd, hidden,
+                                         weights::DenseFormat::bf16);
                 lw.qsa.idx_q_norm = ld.norm_f32(ap + "indexer.q_layernorm.weight", idx_hd, true);
                 lw.qsa.idx_k_norm = ld.norm_f32(ap + "indexer.k_layernorm.weight", idx_hd, true);
             }
@@ -3149,8 +3151,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         if (lw.has_ple) {
             if (ld.is_gguf()) {
                 if (bundle.contains(gp + "ple_key.weight")) {
-                    lw.ple.key = ld.dense(gp + "ple_key.weight", hc_dim, ple_embed_dim);
-                    lw.ple.value = ld.dense(gp + "ple_value.weight", hidden, ple_embed_dim);
+                    lw.ple.key = ld.dense(gp + "ple_key.weight", hc_dim, ple_embed_dim,
+                                          weights::DenseFormat::bf16);
+                    lw.ple.value = ld.dense(gp + "ple_value.weight", hidden, ple_embed_dim,
+                                            weights::DenseFormat::bf16);
                     lw.ple.norm_key = ld.norm_f32(gp + "ple_norm_key.weight", hc_dim, false);
                     lw.ple.norm_query = ld.norm_f32(gp + "ple_norm_query.weight", hc_dim, false);
                     lw.ple.norm_conv = ld.norm_f32(gp + "ple_norm_conv.weight", hc_dim, false);
@@ -3161,8 +3165,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             } else {
                 const std::string pp = hp + "ple.";
                 if (has_hf_linear(bundle, pp + "key_proj.weight")) {
-                    lw.ple.key = ld.dense(pp + "key_proj.weight", hc_dim, ple_embed_dim);
-                    lw.ple.value = ld.dense(pp + "value_proj.weight", hidden, ple_embed_dim);
+                    lw.ple.key = ld.dense(pp + "key_proj.weight", hc_dim, ple_embed_dim,
+                                          weights::DenseFormat::bf16);
+                    lw.ple.value = ld.dense(pp + "value_proj.weight", hidden, ple_embed_dim,
+                                            weights::DenseFormat::bf16);
                     lw.ple.norm_key = ld.norm_f32(pp + "norm_key.weight", hc_dim, true);
                     lw.ple.norm_query = ld.norm_f32(pp + "norm_query.weight", hc_dim, true);
                     lw.ple.norm_conv = ld.norm_f32(pp + "norm_conv.weight", hc_dim, true);

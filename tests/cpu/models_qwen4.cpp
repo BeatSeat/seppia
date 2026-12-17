@@ -1243,6 +1243,59 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
 }
 
+void test_prefill_w8a8_policy() {
+    alignas(16) uint8_t dummy_data[64]{};
+    float dummy_scales[1]{1.0f};
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+    sm86.has_fp8 = false;
+    gpu::Facts sm89{};
+    sm89.cc_major = 8;
+    sm89.cc_minor = 9;
+    sm89.has_fp8 = true;
+    gpu::Facts sm75{};
+    sm75.cc_major = 7;
+    sm75.cc_minor = 5;
+    sm75.has_fp8 = false;
+
+    weights::Dense native_i8{};
+    native_i8.data = dummy_data;
+    native_i8.scales = dummy_scales;
+    native_i8.rows = 2048;
+    native_i8.cols = 2048;
+    native_i8.format = weights::DenseFormat::int8;
+    native_i8.layout = weights::DenseLayout::row_major;
+
+    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 128, sm86));
+    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 512, sm89));
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 127, sm86));
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 128, sm75));
+
+    weights::Dense bad_align = native_i8;
+    bad_align.data = dummy_data + 1;
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(bad_align, 256, sm86));
+    weights::Dense no_scales = native_i8;
+    no_scales.scales = nullptr;
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(no_scales, 256, sm86));
+
+    for (weights::DenseFormat fmt : {weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
+                                     weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                                     weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                                     weights::DenseFormat::exl3}) {
+        weights::Dense w{};
+        w.data = dummy_data;
+        w.scales = dummy_scales;
+        w.rows = 2048;
+        w.cols = 2048;
+        w.format = fmt;
+        w.layout = weights::DenseLayout::row_major;
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 128, sm86));
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm86));
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm89));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1261,5 +1314,6 @@ int main() {
         test_ct_nvfp4_and_storage_u8_guard();
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
+        test_prefill_w8a8_policy();
     });
 }
