@@ -157,27 +157,16 @@ pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
         *reinterpret_cast<uint4*>(vd + 8 * lane) =
             *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
     } else if constexpr (Kind == GqaKvKind::fp8) {
-        (void)aux_cache;
-        (void)aux_page_stride;
         auto* const kd =
             reinterpret_cast<uint8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
             sub_off;
         auto* const vd =
             reinterpret_cast<uint8_t*>(v_cache + static_cast<int64_t>(phys_page) * v_page_stride) +
             sub_off;
-        float k0[4], k1[4], v0[4], v1[4];
-        load_bf16x4(k_src + src_off + 4 * lane, k0);
-        load_bf16x4(k_src + src_off + 128 + 4 * lane, k1);
-        load_bf16x4(v_src + src_off + 4 * lane, v0);
-        load_bf16x4(v_src + src_off + 128 + 4 * lane, v1);
-        *reinterpret_cast<uint32_t*>(kd + 4 * lane) =
-            fp8x::f32x4_to_e4m3x4(k0[0], k0[1], k0[2], k0[3]);
-        *reinterpret_cast<uint32_t*>(kd + 128 + 4 * lane) =
-            fp8x::f32x4_to_e4m3x4(k1[0], k1[1], k1[2], k1[3]);
-        *reinterpret_cast<uint32_t*>(vd + 4 * lane) =
-            fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
-        *reinterpret_cast<uint32_t*>(vd + 128 + 4 * lane) =
-            fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+        auto* const ad = reinterpret_cast<float2*>(
+                             aux_cache + static_cast<int64_t>(phys_page) * aux_page_stride) +
+                         sub_tok_h;
+        gqa_fp8_pack_warp_token(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
     } else {
         auto* const kd =
             reinterpret_cast<int8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
@@ -422,19 +411,12 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
                                      v_cache + static_cast<int64_t>(phys_page) *
                                                    args.v_page_stride_bytes) +
                                  sub_off;
-                float k0[4], k1[4], v0[4], v1[4];
-                load_bf16x4(k_src + src_off + 4 * lane, k0);
-                load_bf16x4(k_src + src_off + 128 + 4 * lane, k1);
-                load_bf16x4(v_src + src_off + 4 * lane, v0);
-                load_bf16x4(v_src + src_off + 128 + 4 * lane, v1);
-                *reinterpret_cast<uint32_t*>(kd + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k0[0], k0[1], k0[2], k0[3]);
-                *reinterpret_cast<uint32_t*>(kd + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k1[0], k1[1], k1[2], k1[3]);
-                *reinterpret_cast<uint32_t*>(vd + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
-                *reinterpret_cast<uint32_t*>(vd + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+                auto* const ad = reinterpret_cast<float2*>(
+                                     static_cast<char*>(args.aux_cache) +
+                                     static_cast<int64_t>(phys_page) *
+                                         args.aux_page_stride_bytes) +
+                                 sub_tok_h;
+                gqa_fp8_pack_warp_token(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
             } else {
                 auto* const kd = reinterpret_cast<int8_t*>(
                                      k_cache + static_cast<int64_t>(phys_page) *
@@ -508,7 +490,7 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
     pdl_launch_dependents();
 }
 
-template <typename ElemT, bool CopyAux>
+template <typename ElemT, int AuxKind>
 __global__ void __launch_bounds__(256)
 gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
     const int layer = static_cast<int>(blockIdx.x);
@@ -534,7 +516,7 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
         args.block_tables + static_cast<int64_t>(s.slot_id) * args.max_pages_per_slot;
     auto* const k_cache = static_cast<char*>(args.k_cache[layer]);
     auto* const v_cache = static_cast<char*>(args.v_cache[layer]);
-    auto* const aux_cache = CopyAux ? static_cast<char*>(args.aux_cache[layer]) : nullptr;
+    auto* const aux_cache = (AuxKind != 0) ? static_cast<char*>(args.aux_cache[layer]) : nullptr;
     const int64_t pos0 = static_cast<int64_t>(s.seq_tokens);
 
     for (int i = 1; i < n; ++i) {
@@ -565,7 +547,15 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
             v_cache + static_cast<int64_t>(dst_pp) * args.v_page_stride_bytes);
         kd[dst_sub_off] = ks[src_sub_off];
         vd[dst_sub_off] = vs[src_sub_off];
-        if constexpr (CopyAux) {
+        if constexpr (AuxKind == 1) {
+            if (d == 0) {
+                auto* const as = reinterpret_cast<const float2*>(
+                    aux_cache + static_cast<int64_t>(src_pp) * args.aux_page_stride_bytes);
+                auto* const ad = reinterpret_cast<float2*>(
+                    aux_cache + static_cast<int64_t>(dst_pp) * args.aux_page_stride_bytes);
+                ad[dst_sub_tok_h] = as[src_sub_tok_h];
+            }
+        } else if constexpr (AuxKind == 2) {
             if (d < 2 * k_gqa_i8_groups) {
                 auto* const as = reinterpret_cast<const uint16_t*>(
                     aux_cache + static_cast<int64_t>(src_pp) * args.aux_page_stride_bytes);
@@ -696,11 +686,12 @@ void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream) {
                 static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), nullptr, ks,
                 vs, 0);
         } else if (args.format == kv::Format::fp8) {
+            SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_pack_kv_paged: null fp8 aux");
             pack_gqa_paged_unsealed_kernel<GqaKvKind::fp8><<<blocks, 256, 0, cu_stream>>>(
                 static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
                 args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), nullptr, ks,
-                vs, 0);
+                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache),
+                static_cast<char*>(args.aux_cache), ks, vs, as);
         } else {
             SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_pack_kv_paged: null int8 aux");
             pack_gqa_paged_unsealed_kernel<GqaKvKind::int8><<<blocks, 256, 0, cu_stream>>>(
@@ -787,6 +778,7 @@ void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream) {
                                   cu_stream, use_pdl, a, 0u));
             break;
         case kv::Format::fp8:
+            SEPPIA_CHECK(a.aux_cache != nullptr, "attn::gqa_pack_kv_slots: null fp8 aux");
             CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::fp8>, grid, dim3(128), 0,
                                   cu_stream, use_pdl, a, 0u));
             break;
@@ -850,11 +842,15 @@ void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream) {
     const bool use_pdl = pdl_device_enabled();
     switch (a.format) {
         case kv::Format::bf16:
-            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint16_t, false>, grid, dim3(256), 0,
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint16_t, 0>, grid, dim3(256), 0,
                                   cu_stream, use_pdl, a, 0u));
             break;
         case kv::Format::fp8:
-            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, false>, grid, dim3(256), 0,
+            for (int l = 0; l < a.layers; ++l) {
+                SEPPIA_CHECK(a.aux_cache[l] != nullptr,
+                             "attn::gqa_compact_kv_slots: null fp8 aux");
+            }
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, 1>, grid, dim3(256), 0,
                                   cu_stream, use_pdl, a, 0u));
             break;
         case kv::Format::int8:
@@ -862,7 +858,7 @@ void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream) {
                 SEPPIA_CHECK(a.aux_cache[l] != nullptr,
                              "attn::gqa_compact_kv_slots: null int8 aux");
             }
-            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, true>, grid, dim3(256), 0,
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, 2>, grid, dim3(256), 0,
                                   cu_stream, use_pdl, a, 0u));
             break;
         case kv::Format::seal4:
