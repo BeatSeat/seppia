@@ -174,13 +174,16 @@ s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* 
         acc[bt][3] = 0.0f;
     }
     if constexpr (SplitS == 4) {
-        if constexpr (BT == 4 && (Fmt == weights::DenseFormat::iq3_xxs ||
+        if constexpr (BT >= 2 && (Fmt == weights::DenseFormat::iq3_xxs ||
                                   Fmt == weights::DenseFormat::iq3_s)) {
             pdl_wait();
-            const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
-            mma_raw_tile_step<Fmt, BT, IsM1>(r0, q8_qs, q8_ds, 8, blk0 + 0, m_eff, gid, gth, acc);
-            const RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(tp + 1u * k_tb, lane, gid, wpol);
-            mma_raw_tile_step<Fmt, BT, IsM1>(r1, q8_qs, q8_ds, 8, blk0 + 1, m_eff, gid, gth, acc);
+#pragma unroll 1
+            for (int i = 0; i < 2; ++i) {
+                const RawTile<Fmt> r = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(i) * k_tb, lane, gid, wpol);
+                mma_raw_tile_step<Fmt, BT, IsM1>(r, q8_qs, q8_ds, 8, blk0 + i, m_eff, gid, gth,
+                                                 acc);
+            }
         } else {
             const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
             const RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(tp + 1u * k_tb, lane, gid, wpol);
