@@ -7,6 +7,7 @@
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "models/common/registry.h"
+#include "models/common/spec_helpers.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
 #include "nn/ctx.h"
@@ -30,13 +31,6 @@ namespace seppia::models::deepseek {
 namespace {
 
 constexpr int k_prefill_chunk_tokens = 256;
-
-bool is_stop_token(int32_t tok, std::span<const int32_t> stops) noexcept {
-    for (int32_t s : stops) {
-        if (tok == s) return true;
-    }
-    return false;
-}
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<DeepSeekRuntime>(cfg, std::move(edit_plan));

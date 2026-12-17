@@ -374,12 +374,13 @@ All CLI flags take precedence over environment variables. Engine environment var
 
 | Env Var | CLI Equivalent | Default | Allowed Values / Description |
 |---|---|---|---|
-| `SEPPIA_MODEL` | `MODEL` | — | Model checkpoint directory or `.gguf` path (takes priority over `SEPPIA_MODEL_PATH`) |
-| `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint directory or `.gguf` path if `SEPPIA_MODEL` is unset |
+| `SEPPIA_MODEL` | `MODEL` | — | Model checkpoint directory, `.gguf` path, bare store name, or HuggingFace `org/repo` (takes priority over `SEPPIA_MODEL_PATH`) |
+| `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint path/name if `SEPPIA_MODEL` is unset |
+| `SEPPIA_MODELS` | — | `~/.seppia/models`, `~/.cache/seppia/models` | Primary local model store searched before HuggingFace cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`; set `off` to disable) |
 | `SEPPIA_DEVICE` | `--device` | `0` | CUDA device index (`>= 0`) |
 | `SEPPIA_PROFILE` | `--profile` | `auto` | GPU serving profile: `auto`, `3090`, `4090`, `5090`, `none` |
 | `SEPPIA_QUANT` | `--quant` | Profile default | Compound comma-separated `COMP=FMT` quantization spec (`dense`, `exl3-dense`, `drafter`/`draft`, `kv`, `vision`; `_` normalizes to `-`) |
-| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
+| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `mxfp8`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
 | `SEPPIA_EXL3_DENSE` | `--quant exl3-dense=...` | Profile default | EXL3 dense weight mode: `native`, `q8_0` |
 | `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` | `--quant drafter=...` | Profile default | Drafter dense weight format: `int4`, `int8`, `bf16` |
 | `SEPPIA_KV` | `--quant kv=...` | Profile default | KV cache format: `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` |

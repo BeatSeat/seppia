@@ -968,7 +968,7 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_CHECK(h.find("--no-vision") != std::string::npos &&
                           h.find("--no-kv-grow") != std::string::npos &&
                           h.find("--mmproj") == std::string::npos &&
-                          h.find("dense={auto,native,bf16,fp8,int8,int4}") != std::string::npos &&
+                          h.find("dense={auto,native,bf16,fp8,mxfp8,int8,int4}") != std::string::npos &&
                           h.find("q4_0") == std::string::npos);
 
         cli::ArgParser ap_sb("seppia suffix-build", "test");

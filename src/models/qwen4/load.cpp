@@ -1242,13 +1242,28 @@ class Loader {
             lora_bytes_ += qs_b + ds_b;
         } else {
             const weights::DenseFormat req = force_fmt.value_or(target_dense_);
+            const bool is_mxfp8 =
+                (req == weights::DenseFormat::mxfp8) && rows >= 32 && (cols % 32) == 0;
             const bool quantize =
-                (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
-                rows >= 32 && (cols % 16) == 0;
+                is_mxfp8 || ((req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
+                             rows >= 32 && (cols % 16) == 0);
             if (quantize) {
                 void* q_dev = heap_.alloc(elems, 256);
-                void* sc_dev = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-                if (req == weights::DenseFormat::int8) {
+                const std::size_t sc_bytes =
+                    is_mxfp8 ? (elems / 32u)
+                             : (static_cast<std::size_t>(rows) * sizeof(float));
+                void* sc_dev = heap_.alloc(sc_bytes, 256);
+                const bool want_swz =
+                    is_mxfp8 && rows >= 64 && (rows % 16) == 0 && cols >= 256;
+                const std::size_t swz_bytes =
+                    want_swz ? kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols) : 0u;
+                void* sc_swz = want_swz ? heap_.alloc(swz_bytes, 256) : nullptr;
+                if (is_mxfp8) {
+                    kernels::dense::quantize_mxfp8_rows(wbf_ptr, rows, rows, cols,
+                                                        static_cast<uint8_t*>(q_dev),
+                                                        static_cast<uint8_t*>(sc_dev),
+                                                        static_cast<uint8_t*>(sc_swz), stream_);
+                } else if (req == weights::DenseFormat::int8) {
                     kernels::dense::quantize_int8_rows(wbf_ptr, rows, cols, q_dev,
                                                        static_cast<float*>(sc_dev), stream_);
                 } else {
@@ -1256,7 +1271,8 @@ class Loader {
                                                       static_cast<float*>(sc_dev), stream_);
                 }
                 out = weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
-                lora_bytes_ += elems + static_cast<std::size_t>(rows) * sizeof(float);
+                out.swizzled_scales = sc_swz;
+                lora_bytes_ += elems + sc_bytes + swz_bytes;
             } else {
                 void* d = heap_.alloc(wbf_bytes, 256);
                 CUDA_CHECK(cudaMemcpyAsync(d, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
@@ -2894,8 +2910,11 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
+    const weights::DenseFormat head_fmt =
+        (cfg.policy.head == weights::DenseFormat::mxfp8) ? weights::DenseFormat::fp8
+                                                         : cfg.policy.head;
     w->lm_head =
-        ld.dense(head_name, vocab, hidden, cfg.policy.head, false, allow_head_s8tc, false);
+        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);

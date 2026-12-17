@@ -688,6 +688,10 @@ quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ x_bf16, int rows, int ro
                                      static_cast<std::size_t>(kb) * 32u +
                                      static_cast<std::size_t>(sub) * 8u;
             *reinterpret_cast<uint2*>(out_fp8 + base) = make_uint2(0u, 0u);
+            if (out_scales_linear != nullptr && sub == 0) {
+                out_scales_linear[static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks) +
+                                  static_cast<std::size_t>(kb)] = 0x7Fu;
+            }
         }
         if (out_scales_swz != nullptr && sub == 0) {
             out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;

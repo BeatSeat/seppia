@@ -148,7 +148,9 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
         policy.w13_expert[i] = ExpertFormat::nvfp4;
         policy.w2_expert[i] = ExpertFormat::nvfp4;
     }
-    policy.head = overrides.head.value_or(base_dense);
+    const DenseFormat default_head =
+        (base_dense == DenseFormat::mxfp8) ? DenseFormat::fp8 : base_dense;
+    policy.head = overrides.head.value_or(default_head);
     policy.embed = overrides.embed.value_or(DenseFormat::bf16);
     policy.is_embed_host = is_embed_host;
     policy.quant_override_dir = overrides.quant_override_dir;

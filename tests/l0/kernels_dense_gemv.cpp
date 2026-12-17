@@ -1,6 +1,7 @@
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/small_gemm.h"
 #include "models/inkling2/arch.h"
@@ -2858,6 +2859,116 @@ int main() {
                 }
             }
             std::printf("PASS quantize_act_fp8 BF16 subnormal guard (cols=256/2048/9216, 0 E4M3 NaN)\n");
+        }
+
+        {
+            constexpr int rows = 67;
+            constexpr int rows_pad = 80;
+            constexpr int cols = 256;
+            constexpr int n_blks = cols / 32;
+            constexpr int k_sf_tiles = (n_blks + 3) / 4;
+            const std::size_t swz_bytes = dense::mxfp8_swizzled_scale_bytes(rows_pad, cols);
+            std::vector<float> h_f = randn_bf16(rng, sz(rows, cols), 0.75);
+            h_f[0] = std::numeric_limits<float>::quiet_NaN();
+            h_f[1] = std::numeric_limits<float>::infinity();
+            for (int c = 0; c < 32; ++c) h_f[sz(3, cols) + sz(c)] = 0.0f;
+            DeviceArray<uint16_t> d_x(to_bf16(h_f));
+            DeviceArray<uint8_t> d_fp8(sz(rows_pad, cols));
+            DeviceArray<uint8_t> d_lin(sz(rows_pad, n_blks));
+            DeviceArray<uint8_t> d_swz(swz_bytes);
+            CUDA_CHECK(cudaMemsetAsync(d_fp8.get(), 0xA5, d_fp8.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(d_lin.get(), 0xA5, d_lin.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(d_swz.get(), 0xA5, d_swz.bytes(), ctx.stream.get()));
+            dense::quantize_mxfp8_rows(d_x.get(), rows, rows_pad, cols, d_fp8.get(), d_lin.get(),
+                                       d_swz.get(), ctx.stream.get());
+            ctx.sync();
+            const auto h_fp8 = d_fp8.download();
+            const auto h_lin = d_lin.download();
+            const auto h_swz = d_swz.download();
+            auto swz_idx = [](int r, int kb) -> std::size_t {
+                const int r_tile = r >> 7;
+                const int r_in = r & 127;
+                const int k_tile = kb >> 2;
+                const int k_in = kb & 3;
+                return (static_cast<std::size_t>(r_tile) * k_sf_tiles +
+                        static_cast<std::size_t>(k_tile)) *
+                           512u +
+                       static_cast<std::size_t>((r_in & 31) * 16 + (r_in >> 5) * 4 + k_in);
+            };
+            for (int r = 0; r < rows_pad; ++r) {
+                for (int kb = 0; kb < n_blks; ++kb) {
+                    const uint8_t lin_u = h_lin[sz(r, n_blks) + sz(kb)];
+                    const uint8_t swz_u = h_swz[swz_idx(r, kb)];
+                    SEPPIA_TEST_EQ(lin_u, swz_u);
+                    if (r >= rows) {
+                        SEPPIA_TEST_EQ(lin_u, static_cast<uint8_t>(0x7Fu));
+                        for (int i = 0; i < 32; ++i) {
+                            SEPPIA_TEST_EQ(h_fp8[sz(r, cols) + sz(kb * 32 + i)],
+                                           static_cast<uint8_t>(0u));
+                        }
+                    } else if (r == 3 && kb == 0) {
+                        SEPPIA_TEST_EQ(lin_u, static_cast<uint8_t>(0x7Fu));
+                    } else {
+                        for (int i = 0; i < 32; ++i) {
+                            SEPPIA_TEST_CHECK((h_fp8[sz(r, cols) + sz(kb * 32 + i)] & 0x7Fu) !=
+                                              0x7Fu);
+                        }
+                    }
+                }
+            }
+            const bool has_mx = seppia::kernels::blas::supports_mxfp8_gemm();
+            SEPPIA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+            if (ctx.facts.cc() < 120) {
+                SEPPIA_TEST_CHECK(!has_mx);
+            } else if (has_mx) {
+                constexpr int m = 64, n = 128, k = 256;
+                constexpr int nb = k / 32;
+                const std::vector<float> hx = randn_bf16(rng, sz(m, k), 0.5);
+                const std::vector<float> hw = randn_bf16(rng, sz(n, k), 0.5);
+                DeviceArray<uint16_t> dx(to_bf16(hx)), dw(to_bf16(hw));
+                DeviceArray<uint8_t> dqx(sz(m, k)), dqw(sz(n, k));
+                DeviceArray<uint8_t> dlx(sz(m, nb)), dlw(sz(n, nb));
+                DeviceArray<uint8_t> dsx(dense::mxfp8_swizzled_scale_bytes(m, k));
+                DeviceArray<uint8_t> dsw(dense::mxfp8_swizzled_scale_bytes(n, k));
+                dense::quantize_mxfp8_rows(dx.get(), m, m, k, dqx.get(), dlx.get(), dsx.get(),
+                                           ctx.stream.get());
+                dense::quantize_mxfp8_rows(dw.get(), n, n, k, dqw.get(), dlw.get(), dsw.get(),
+                                           ctx.stream.get());
+                DeviceArray<uint16_t> dy(sz(m, n));
+                DeviceArray<uint8_t> dws(std::size_t{4} << 20);
+                SEPPIA_TEST_CHECK(seppia::kernels::blas::mxfp8_gemm(
+                    dqx.get(), dsx.get(), k, dqw.get(), dsw.get(), k, dy.get(), n, m, n, k,
+                    dws.get(), dws.bytes(), ctx.stream.get()));
+                ctx.sync();
+                const auto got = bf16_download(dy);
+                const auto hqx = dqx.download();
+                const auto hqw = dqw.download();
+                const auto hlx = dlx.download();
+                const auto hlw = dlw.download();
+                std::vector<double> ref(sz(m, n), 0.0), rnd(sz(m, n), 0.0);
+                for (int r = 0; r < m; ++r) {
+                    for (int c = 0; c < n; ++c) {
+                        double acc = 0.0;
+                        for (int kb = 0; kb < nb; ++kb) {
+                            const double sx = std::ldexp(1.0, static_cast<int>(hlx[sz(r, nb) + sz(kb)]) - 127);
+                            const double sw = std::ldexp(1.0, static_cast<int>(hlw[sz(c, nb) + sz(kb)]) - 127);
+                            double bsum = 0.0;
+                            for (int i = 0; i < 32; ++i) {
+                                const int kk = kb * 32 + i;
+                                bsum += static_cast<double>(fp8_e4m3_to_f32(hqx[sz(r, k) + sz(kk)])) *
+                                        static_cast<double>(fp8_e4m3_to_f32(hqw[sz(c, k) + sz(kk)]));
+                            }
+                            acc += bsum * sx * sw;
+                        }
+                        ref[sz(r, n) + sz(c)] = acc;
+                        rnd[sz(r, n) + sz(c)] = rbf(acc);
+                    }
+                }
+                ok &= OracleCheck{"blas::mxfp8_gemm 64x128x256", 1.0 / 64.0, 2e-4, 0.01}(got, ref,
+                                                                                         &rnd);
+            }
+            std::printf("PASS quantize_mxfp8_rows + blas::mxfp8_gemm (supports_mxfp8=%d)\n",
+                        has_mx ? 1 : 0);
         }
 
         SEPPIA_TEST_CHECK(ok);
