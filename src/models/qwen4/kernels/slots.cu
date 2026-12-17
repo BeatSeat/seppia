@@ -944,16 +944,18 @@ __device__ __forceinline__ void solo_compute_sorted_topk_probs(const float* vals
 __device__ __forceinline__ int32_t solo_sample_cdf_topk(const int32_t* ids, const float* probs,
                                                         int k, float u) {
     float cdf = 0.0f;
-    int last_nz = 0;
+    int32_t last_valid = -1;
     for (int i = 0; i < k; ++i) {
+        const int32_t id = ids[i];
+        if (id < 0 || id == 0x7FFFFFFF) continue;
         const float p = probs[i];
         if (p > 0.0f) {
-            last_nz = i;
+            last_valid = id;
             cdf += p;
-            if (cdf > u) return ids[i];
+            if (cdf > u) return id;
         }
     }
-    return ids[last_nz];
+    return last_valid;
 }
 
 __global__ void __launch_bounds__(32)
@@ -987,7 +989,7 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
         const int32_t pred = solo_sample_cdf_topk(ids, probs, top_k, u);
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
+        uint32_t cm = (pred >= 0) ? static_cast<uint32_t>(tree_spec->child_mask[cur]) : 0u;
         while (cm != 0u) {
             const int c = __ffs(static_cast<int>(cm)) - 1;
             cm &= (cm - 1u);

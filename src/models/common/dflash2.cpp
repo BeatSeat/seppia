@@ -1487,6 +1487,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         ((cfg_.hidden_size % 128) != 0 || (cfg_.q_dim() % 128) != 0 ||
          (cfg_.intermediate_size % 128) != 0)) {
         weight_format_ = weights::DenseFormat::int8;
+        perf::state().note("dflash2_int4_align_fallback",
+                           "unaligned drafter dims; fell back from int4 to int8");
+        log::info("dflash2: unaligned dims for int4; falling back to int8");
     }
     const weights::DenseFormat codebook_fmt =
         (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
@@ -1782,14 +1785,18 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             exl3_note = ", exl3_strips=off";
         }
     }
-    char msg[384];
+    char msg[512];
+    const std::string_view wf_name = weights::name_of(weight_format_);
+    const std::string_view hf_name = weights::name_of(heavy_fmt);
+    const std::string_view cf_name = weights::name_of(ctx_proj_fmt);
     std::snprintf(msg, sizeof(msg),
-                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, "
-                  "codebooks=%s(%.1f MiB), "
+                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s "
+                  "(proj=%.*s, ctx=%.*s), codebooks=%s(%.1f MiB), "
                   "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB%s",
                   cfg_.num_layers, cfg_.block_size, ring_slots_,
-                  static_cast<int>(weights::name_of(weight_format_).size()),
-                  weights::name_of(weight_format_).data(),
+                  static_cast<int>(wf_name.size()), wf_name.data(),
+                  static_cast<int>(hf_name.size()), hf_name.data(),
+                  static_cast<int>(cf_name.size()), cf_name.data(),
                   codebooks_on_host_ ? "host" : "vram",
                   static_cast<double>(codebook_bytes_) / (1024.0 * 1024.0),
                   static_cast<double>(draft_ws) / (1024.0 * 1024.0),

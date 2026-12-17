@@ -313,7 +313,6 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
 
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-    seppia::kernels::pdl_launch_dependents();
     if (s != 0) return;
 
     if (tid < FuseRows * tokens) {
@@ -333,6 +332,8 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
                 2.0f * seppia::kernels::sigmoid_f32((v * inj_scale) * 0.25f);
         }
     }
+    __syncthreads();
+    seppia::kernels::pdl_launch_dependents();
 #else
     (void)hc_state;
     (void)tokens;
@@ -514,7 +515,6 @@ hc_norm_down_cta_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
             }
         }
         __syncthreads();
-        if (t0 + CtaChunk >= tokens) seppia::kernels::pdl_launch_dependents();
 
         if (tid < CtaRows * nt) {
             const int j = (CtaChunk == 1) ? tid : (tid / nt);
@@ -548,6 +548,8 @@ hc_norm_down_cta_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
             if (t0 + CtaChunk < tokens) __syncthreads();
         }
     }
+    __syncthreads();
+    seppia::kernels::pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(128)

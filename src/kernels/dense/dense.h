@@ -402,8 +402,9 @@ void mix(const Mix& args, const gpu::Paths& paths, Stream stream);
 
 void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Stream stream);
 
-void embed(const int64_t* tokens, int m, const void* table_bf16, const float* norm_w, float* out,
-           const gpu::Paths& paths, Stream stream, int hidden = 2304);
+void embed(const int64_t* tokens, int m, const void* table_bf16, int vocab_rows,
+           const float* norm_w, float* out, const gpu::Paths& paths, Stream stream,
+           int hidden = 2304);
 
 void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
            float* out, const gpu::Paths& paths, Stream stream);

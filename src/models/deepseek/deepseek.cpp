@@ -65,8 +65,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                               k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
-                                            scratch_bytes, stream_.get());
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, cfg_.profile.precision.kv,
+                                            max_ctx_, 8, scratch_bytes, stream_.get());
     reserve_state_engram_stages();
 
     ckpt_logits_dev_ =

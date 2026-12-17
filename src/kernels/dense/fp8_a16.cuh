@@ -796,7 +796,6 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     if (warp != 0) return;
 
@@ -822,6 +821,8 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             dst_tile[t0 * 16 + gid + 8] = sum.z;
             dst_tile[(t0 + 1) * 16 + gid + 8] = sum.w;
         }
+        __syncwarp();
+        pdl_launch_dependents();
         return;
     }
 
@@ -862,24 +863,22 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             const int d = row0 + (gid & 3);
             const int s_top = gid >> 2;
             const int s_bot = s_top + 2;
-            if (tok0 < active_m) {
-                float p_tok0 = 0.0f;
-                if (top_ok) {
-                    p_tok0 = fmaf(sigmoid_f32(s0 * top_scale), output.load_xn(d, tok0, s_top), 0.0f);
-                    p_tok0 = fmaf(sigmoid_f32(s2 * bot_scale), output.load_xn(d, tok0, s_bot), p_tok0);
-                }
-                const float partner0 = __shfl_xor_sync(0xFFFFFFFFu, p_tok0, 16);
-                if (gid < 4 && top_ok) output.store_mix(d, tok0, p_tok0 + partner0);
+            float p_tok0 = 0.0f;
+            if (tok0 < active_m && top_ok) {
+                p_tok0 = fmaf(sigmoid_f32(s0 * top_scale), output.load_xn(d, tok0, s_top), 0.0f);
+                p_tok0 = fmaf(sigmoid_f32(s2 * bot_scale), output.load_xn(d, tok0, s_bot), p_tok0);
             }
-            if (tok0 + 1 < active_m) {
-                float p_tok1 = 0.0f;
-                if (top_ok) {
-                    p_tok1 = fmaf(sigmoid_f32(s1 * top_scale), output.load_xn(d, tok0 + 1, s_top), 0.0f);
-                    p_tok1 =
-                        fmaf(sigmoid_f32(s3 * bot_scale), output.load_xn(d, tok0 + 1, s_bot), p_tok1);
-                }
-                const float partner1 = __shfl_xor_sync(0xFFFFFFFFu, p_tok1, 16);
-                if (gid < 4 && top_ok) output.store_mix(d, tok0 + 1, p_tok1 + partner1);
+            const float partner0 = __shfl_xor_sync(0xFFFFFFFFu, p_tok0, 16);
+            if (tok0 < active_m && gid < 4 && top_ok) output.store_mix(d, tok0, p_tok0 + partner0);
+
+            float p_tok1 = 0.0f;
+            if (tok0 + 1 < active_m && top_ok) {
+                p_tok1 = fmaf(sigmoid_f32(s1 * top_scale), output.load_xn(d, tok0 + 1, s_top), 0.0f);
+                p_tok1 = fmaf(sigmoid_f32(s3 * bot_scale), output.load_xn(d, tok0 + 1, s_bot), p_tok1);
+            }
+            const float partner1 = __shfl_xor_sync(0xFFFFFFFFu, p_tok1, 16);
+            if (tok0 + 1 < active_m && gid < 4 && top_ok) {
+                output.store_mix(d, tok0 + 1, p_tok1 + partner1);
             }
         } else {
             if (tok0 < active_m) {
@@ -892,6 +891,8 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             }
         }
     }
+    __syncwarp();
+    pdl_launch_dependents();
 }
 
 template <int TokenMmas, class Output>

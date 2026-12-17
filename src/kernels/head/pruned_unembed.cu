@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -1888,13 +1889,11 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
         }
     }
 
+    warp_reduce_best<4>(best_e, best_r);
     const int m = grp * 4 + t;
-    if (m < m_count) {
-        warp_reduce_best<4>(best_e, best_r);
-        if (g == 0) {
-            hdr->cta_cand_est[m][blockIdx.x] = best_e;
-            hdr->cta_cand_row[m][blockIdx.x] = best_r;
-        }
+    if (g == 0 && m < m_count) {
+        hdr->cta_cand_est[m][blockIdx.x] = best_e;
+        hdr->cta_cand_row[m][blockIdx.x] = best_r;
     }
 }
 
@@ -2743,10 +2742,9 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
         atomicMax(&hdr->best_packed[threadIdx.x], cta_best[threadIdx.x]);
     }
 
-    __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        const uint32_t done = atomicAdd(&hdr->done_ctas, 1u);
+        const uint32_t done = atom_add_acq_rel_gpu(&hdr->done_ctas, 1u);
         is_last = (done + 1u == gridDim.x);
     }
     __syncthreads();
@@ -2754,7 +2752,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
 
     if (static_cast<int>(threadIdx.x) < m_count) {
         const int m = static_cast<int>(threadIdx.x);
-        const unsigned long long bp = hdr->best_packed[m];
+        const unsigned long long bp = __ldcg(&hdr->best_packed[m]);
         out[m] = (bp == 0ull || !isfinite(hdr->h_norm[m]))
                      ? -1
                      : static_cast<int32_t>(unpack_argmax_index(bp));
@@ -2807,7 +2805,16 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense 
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    if (hdr->h_norm[m] == 0.0f) {
+    const float h_norm_m = hdr->h_norm[m];
+    if (!isfinite(h_norm_m)) {
+        if (tid < top_k) {
+            hdr->seed_topk_vals[m][tid] = -CUDART_INF_F;
+            hdr->seed_topk_ids[m][tid] = 0x7FFFFFFF;
+        }
+        if (tid == 0) hdr->thresh_raw[m] = CUDART_INF_F;
+        return;
+    }
+    if (h_norm_m == 0.0f) {
         if (tid < top_k) {
             hdr->seed_topk_vals[m][tid] = 0.0f;
             hdr->seed_topk_ids[m][tid] = tid;
@@ -2870,7 +2877,12 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense 
         const float part = exact_dot_partial<Fmt, Layout, 16>(w, r, x_m, gl);
         const float raw_v = group_reduce_sum<16>(part) * RowDecoder<Fmt, Layout>::row_scale(w, r);
         if (gl == 0) {
-            seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
+            if (isfinite(raw_v)) {
+                seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
+            } else {
+                seed_vals[s] = -CUDART_INF_F;
+                sel_rows[s] = -1;
+            }
         }
     }
     __syncthreads();
@@ -2999,7 +3011,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
                     if ((sub_mask & (1u << lm)) != 0u) {
                         const int m = m0 + lm;
                         const float raw_v = group_reduce_sum<16>(parts[lm]) * sc;
-                        if (gl == 0) {
+                        if (gl == 0 && isfinite(raw_v)) {
                             const float val =
                                 normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
                             if (common::topk_better(val, r, floor_v[m], floor_id[m])) {
@@ -3015,7 +3027,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * w.cols;
             const float part = exact_dot_partial<Fmt, Layout, 16>(w, r, x_m, gl);
             const float raw_v = group_reduce_sum<16>(part) * sc;
-            if (gl == 0) {
+            if (gl == 0 && isfinite(raw_v)) {
                 const float val = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
                 if (common::topk_better(val, r, floor_v[m], floor_id[m])) {
                     wave_vals[m][g16] = val;
@@ -3063,12 +3075,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
 
     __syncthreads();
     if (tid == 0) {
-        uint32_t done;
-        // Acquire-release atomic orders prior topk_*_stage stores before last-CTA reads.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(done)
-                     : "l"(&hdr->done_ctas)
-                     : "memory");
+        const uint32_t done = atom_add_acq_rel_gpu(&hdr->done_ctas, 1u);
         is_last = (done + 1u == gridDim.x);
     }
     __syncthreads();
@@ -3113,7 +3120,8 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             const std::size_t dst =
                 static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
                 static_cast<std::size_t>(k);
-            ids_out[dst] = cta_ids[m][k];
+            const int32_t out_id = cta_ids[m][k];
+            ids_out[dst] = (out_id == 0x7FFFFFFF) ? -1 : out_id;
             vals_out[dst] = cta_vals[m][k];
         }
     }

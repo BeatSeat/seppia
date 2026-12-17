@@ -2754,6 +2754,112 @@ int main() {
             std::printf("PASS dequant_rows adversarial OOB/negative guard (fp8/int8/bf16/int4)\n");
         }
 
+        {
+            Rng embed_rng(20261218ULL);
+            constexpr int vocab_rows = 32;
+            const std::vector<int64_t> bad_tokens = {
+                0,
+                -1,
+                -999999LL,
+                std::numeric_limits<int64_t>::min(),
+                vocab_rows,
+                0x7FFFFFFFLL,
+                (1LL << 32),
+                vocab_rows - 1,
+            };
+            const int n_toks = static_cast<int>(bad_tokens.size());
+            DeviceArray<int64_t> d_toks(bad_tokens);
+
+            for (int hidden_dim : {k_h, 2048}) {
+                const DenseMat mat_bf16 = make_dense(embed_rng, vocab_rows, hidden_dim, F::bf16, 0.25);
+                const std::vector<float> norm_w(sz(hidden_dim), 1.0f);
+                DeviceArray<float> d_norm_w(norm_w);
+                DeviceArray<float> d_out(sz(n_toks, hidden_dim));
+                CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xA5, d_out.bytes(), ctx.stream.get()));
+                dense::embed(d_toks.get(), n_toks, mat_bf16.desc(), d_norm_w.get(), d_out.get(),
+                             ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto h_out = d_out.download();
+                for (int r = 0; r < n_toks; ++r) {
+                    const int64_t tid = bad_tokens[static_cast<std::size_t>(r)];
+                    const bool valid = tid >= 0 && tid < vocab_rows;
+                    if (!valid) {
+                        for (int c = 0; c < hidden_dim; ++c) {
+                            SEPPIA_TEST_EQ(h_out[sz(r, hidden_dim) + sz(c)], 0.0f);
+                        }
+                    } else {
+                        bool any_nonzero = false;
+                        for (int c = 0; c < hidden_dim; ++c) {
+                            const float v = h_out[sz(r, hidden_dim) + sz(c)];
+                            SEPPIA_TEST_CHECK(std::isfinite(v));
+                            if (v != 0.0f) any_nonzero = true;
+                        }
+                        SEPPIA_TEST_CHECK(any_nonzero);
+                    }
+                }
+            }
+
+            {
+                const DenseMat mat_i8 = make_dense(embed_rng, vocab_rows, k_h, F::int8, 0.25);
+                const std::vector<float> norm_w(sz(k_h), 1.0f);
+                DeviceArray<float> d_norm_w(norm_w);
+                DeviceArray<float> d_out(sz(n_toks, k_h));
+                CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xA5, d_out.bytes(), ctx.stream.get()));
+                dense::embed(d_toks.get(), n_toks, mat_i8.desc(), d_norm_w.get(), d_out.get(),
+                             ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto h_out = d_out.download();
+                for (int r = 0; r < n_toks; ++r) {
+                    const int64_t tid = bad_tokens[static_cast<std::size_t>(r)];
+                    const bool valid = tid >= 0 && tid < vocab_rows;
+                    if (!valid) {
+                        for (int c = 0; c < k_h; ++c) {
+                            SEPPIA_TEST_EQ(h_out[sz(r, k_h) + sz(c)], 0.0f);
+                        }
+                    } else {
+                        bool any_nonzero = false;
+                        for (int c = 0; c < k_h; ++c) {
+                            const float v = h_out[sz(r, k_h) + sz(c)];
+                            SEPPIA_TEST_CHECK(std::isfinite(v));
+                            if (v != 0.0f) any_nonzero = true;
+                        }
+                        SEPPIA_TEST_CHECK(any_nonzero);
+                    }
+                }
+            }
+            std::printf("PASS dense::embed adversarial OOB/negative guard (bf16_2304/bf16_generic/int8)\n");
+        }
+
+        {
+            for (int cols : {256, 2048, 9216}) {
+                constexpr int rows = 4;
+                std::vector<uint16_t> h_x(sz(rows, cols), 0u);
+                h_x[sz(0, cols) + 0] = 0x0001u;
+                h_x[sz(0, cols) + 1] = 0x8001u;
+                h_x[sz(1, cols) + 3] = 0x0002u;
+                h_x[sz(2, cols) + 7] = 0x3F80u;
+                DeviceArray<uint16_t> d_x(h_x);
+                DeviceArray<uint8_t> d_fp8(sz(rows, cols));
+                DeviceArray<float> d_scales(rows);
+                dense::quantize_act_fp8(d_x.get(), rows, cols, d_fp8.get(), d_scales.get(),
+                                        ctx.stream.get());
+                ctx.sync();
+                const auto h_fp8 = d_fp8.download();
+                const auto h_scales = d_scales.download();
+                for (int r = 0; r < rows; ++r) {
+                    SEPPIA_TEST_CHECK(std::isfinite(h_scales[static_cast<std::size_t>(r)]));
+                    if (r == 0 || r == 1 || r == 3) {
+                        SEPPIA_TEST_EQ(h_scales[static_cast<std::size_t>(r)], 0.0f);
+                    }
+                    for (int c = 0; c < cols; ++c) {
+                        const uint8_t q = h_fp8[sz(r, cols) + sz(c)];
+                        SEPPIA_TEST_CHECK((q & 0x7Fu) != 0x7Fu);
+                    }
+                }
+            }
+            std::printf("PASS quantize_act_fp8 BF16 subnormal guard (cols=256/2048/9216, 0 E4M3 NaN)\n");
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }
