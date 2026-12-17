@@ -109,9 +109,15 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);
     const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
-    const int aligned_tokens = (kv_tokens / align) * align;
+    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    const bool is_slot_on_boundary = (kv_tokens % align) == 0;
+    const int state_tokens =
+        (parks_slot_state && !is_slot_on_boundary) ? ar.highest_saved_split : kv_tokens;
+    const int aligned_tokens = (state_tokens / align) * align;
     const int min_tokens = warmed_prefix ? align : std::max(align, cfg_.min_park_tokens);
-    if (aligned_tokens < min_tokens) return false;
+    if (aligned_tokens < min_tokens || (parks_slot_state && aligned_tokens != state_tokens)) {
+        return false;
+    }
 
     const int need_pages = aligned_tokens / page_tokens;
     const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(ar.slot_id);
@@ -126,10 +132,15 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
         if (img.start_token < aligned_tokens) entry.image_digests.push_back(img);
     }
 
-    const std::optional<models::SlotRef> state_slot =
-        (batch_spec_.branch_mode == models::BranchMode::checkpointed)
-            ? std::optional<models::SlotRef>(models::SlotRef{ar.slot_id, models::SlotKind::active})
-            : std::nullopt;
+    std::optional<models::SlotRef> state_slot;
+    if (parks_slot_state && is_slot_on_boundary) {
+        state_slot = models::SlotRef{ar.slot_id, models::SlotKind::active};
+    } else if (parks_slot_state) {
+        const int32_t checkpoint_slot =
+            kv_pool_.find_checkpoint_slot(entry.tokens, entry.image_digests, entry.tenant_ns);
+        if (checkpoint_slot < 0) return false;
+        state_slot = models::SlotRef{checkpoint_slot, models::SlotKind::checkpoint};
+    }
     const std::span<const int32_t> park_pids(slot_pids.data(),
                                              static_cast<std::size_t>(need_pages));
     const bool ok = park_snapshot_to_tier(std::move(entry), park_pids, state_slot, warmed_prefix);

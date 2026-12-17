@@ -170,6 +170,10 @@ class KvPool {
                                 std::span<const tier::ImageDigest> images,
                                 uint64_t tenant_ns) const noexcept;
 
+    int32_t find_checkpoint_slot(std::span<const int32_t> prefix_tokens,
+                                 std::span<const tier::ImageDigest> images,
+                                 uint64_t tenant_ns) const noexcept;
+
     void detach_tier_entry(uint64_t tier_store_id);
     void clear_tier_entries();
 
