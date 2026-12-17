@@ -906,7 +906,8 @@ class Qwen4Runtime final : public ModelRuntime {
                            draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
-                       const kernels_q4::HcWriteSpec* hc_write) const;
+                       const kernels_q4::HcWriteSpec* hc_write,
+                       const QuantAct* prefill_act = nullptr) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;

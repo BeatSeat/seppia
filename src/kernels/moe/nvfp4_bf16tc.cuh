@@ -483,7 +483,7 @@ void down_nvfp4_bf16tc_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
 void down_nvfp4_bf16tc_slots_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                   const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
                                   float* slots_f32, const LaunchPolicy& policy, const Shape& shape,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, bool prestage_wl = false);
 
 void down_nvfp4_bf16tc_residual_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                      const float* wts, const Expert& expert, float* dst_f32,
@@ -909,6 +909,7 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
     const uint64_t wpol = l2::policy<E>();
 
     pdl_wait();
+    pdl_trigger();
     const Nvfp4Worklist* active_wl = wl;
     if constexpr (k_smem_wl) {
         build_nvfp4_worklist_cta128(idx, m * top_k, top_k, &smem_wl);
@@ -969,20 +970,34 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
         const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(local_r1)) * row_sb;
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        Nvfp4Chunk r0{make_uint4(0u, 0u, 0u, 0u), 0u};
+        Nvfp4Chunk r1{make_uint4(0u, 0u, 0u, 0u), 0u};
+        if (t < n_k_chunks) {
+            if (valid0) r0 = load_nvfp4_chunk<E>(w0, s0, t, wpol);
+            if (valid1) r1 = load_nvfp4_chunk<E>(w1, s1, t, wpol);
+        }
+        load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, 0, smem.x);
 #pragma unroll 1
         for (int k_base = 0; k_base < hidden; k_base += 128) {
-            load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, k_base, smem.x);
-            const int c = (k_base >> 5) + t;
-            Nvfp4Chunk r0{make_uint4(0u, 0u, 0u, 0u), 0u};
-            Nvfp4Chunk r1{make_uint4(0u, 0u, 0u, 0u), 0u};
-            if (c < n_k_chunks) {
-                if (valid0) r0 = load_nvfp4_chunk<E>(w0, s0, c, wpol);
-                if (valid1) r1 = load_nvfp4_chunk<E>(w1, s1, c, wpol);
-            }
             __syncthreads();
+            const int k_next = k_base + 128;
+            const int c_next = (k_next >> 5) + t;
+            Nvfp4Chunk nr0{make_uint4(0u, 0u, 0u, 0u), 0u};
+            Nvfp4Chunk nr1{make_uint4(0u, 0u, 0u, 0u), 0u};
+            if (k_next < hidden && c_next < n_k_chunks) {
+                if (valid0) nr0 = load_nvfp4_chunk<E>(w0, s0, c_next, wpol);
+                if (valid1) nr1 = load_nvfp4_chunk<E>(w1, s1, c_next, wpol);
+            }
             mma_nvfp4_bf16_u4(r0, r1, smem.x[0][g * 4 + t], smem.x[1][g * 4 + t],
                               smem.x[2][g * 4 + t], smem.x[3][g * 4 + t], acc);
-            __syncthreads();
+            if (k_next < hidden) {
+                __syncthreads();
+                load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, k_next, smem.x);
+                r0 = nr0;
+                r1 = nr1;
+            } else if constexpr (k_split) {
+                __syncthreads();
+            }
         }
 
         const float wfac = ld_ro_weight_f32(wfactor + e);
@@ -1064,10 +1079,9 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
         }
         if (work + grid_x < total_work) __syncthreads();
     }
-    pdl_trigger();
 }
 
-template <l2::Evict E>
+template <l2::Evict E, bool k_prestage_wl>
 __global__ void __launch_bounds__(128, 4)
 moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
                                               const Nvfp4Worklist* __restrict__ wl,
@@ -1092,50 +1106,127 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
     const std::size_t row_sb = static_cast<std::size_t>(inter >> 4);
     const uint64_t wpol = l2::policy<E>();
 
-    pdl_wait();
+    if constexpr (!k_prestage_wl) {
+        pdl_wait();
+        pdl_trigger();
+    }
     const int n_chunks = pdl_load_gpu_relaxed_i32(&wl->n_chunks);
     const int total_work = n_chunks * n_row_tiles;
 
-#pragma unroll 1
-    for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
-        const int ch = work / n_row_tiles;
-        const int row_tile = work - ch * n_row_tiles;
-        const int e = pdl_load_gpu_relaxed_i32(&wl->chunk_exp[ch]);
-        const int start = pdl_load_gpu_relaxed_i32(&wl->chunk_start[ch]);
-        const int m_chunk = pdl_load_gpu_relaxed_i32(&wl->chunk_cnt[ch]);
+    int first_e = 0;
+    int first_m_chunk = 0;
+    int first_r0 = 0;
+    int first_r1 = 0;
+    bool first_valid0 = false;
+    bool first_valid1 = false;
+    const uint8_t* first_w0 = nullptr;
+    const uint8_t* first_s0 = nullptr;
+    const uint8_t* first_w1 = nullptr;
+    const uint8_t* first_s1 = nullptr;
+    Nvfp4Chunk pre_rw0{make_uint4(0u, 0u, 0u, 0u), 0u};
+    Nvfp4Chunk pre_rw1{make_uint4(0u, 0u, 0u, 0u), 0u};
 
-        if (tid < m_chunk) {
-            const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + tid]);
-            s_slot[tid] = sl;
-            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
-        }
-        __syncthreads();
-
-        const int r0 = row_tile * 64 + wid * 16 + g;
-        const int r1 = r0 + 8;
-        const bool valid0 = r0 < hidden;
-        const bool valid1 = r1 < hidden;
-        const std::size_t exp_base = static_cast<std::size_t>(e) * static_cast<std::size_t>(hidden);
-        const uint8_t* w0 = w + (exp_base + static_cast<std::size_t>(r0)) * row_cb;
-        const uint8_t* s0 = ws + (exp_base + static_cast<std::size_t>(r0)) * row_sb;
-        const uint8_t* w1 = w + (exp_base + static_cast<std::size_t>(r1)) * row_cb;
-        const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(r1)) * row_sb;
-
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
-        for (int k_base = 0; k_base < inter; k_base += 128) {
-            load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, k_base, smem_x);
-            const int c = (k_base >> 5) + t;
-            Nvfp4Chunk rw0{make_uint4(0u, 0u, 0u, 0u), 0u};
-            Nvfp4Chunk rw1{make_uint4(0u, 0u, 0u, 0u), 0u};
-            if (c < n_k_chunks) {
-                if (valid0) rw0 = load_nvfp4_chunk<E>(w0, s0, c, wpol);
-                if (valid1) rw1 = load_nvfp4_chunk<E>(w1, s1, c, wpol);
+    if constexpr (k_prestage_wl) {
+        const int work0 = static_cast<int>(blockIdx.x);
+        if (work0 < total_work) {
+            const int ch = work0 / n_row_tiles;
+            const int row_tile = work0 - ch * n_row_tiles;
+            first_e = pdl_load_gpu_relaxed_i32(&wl->chunk_exp[ch]);
+            const int start = pdl_load_gpu_relaxed_i32(&wl->chunk_start[ch]);
+            first_m_chunk = pdl_load_gpu_relaxed_i32(&wl->chunk_cnt[ch]);
+            if (tid < first_m_chunk) {
+                const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + tid]);
+                s_slot[tid] = sl;
+                s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            }
+            first_r0 = row_tile * 64 + wid * 16 + g;
+            first_r1 = first_r0 + 8;
+            first_valid0 = first_r0 < hidden;
+            first_valid1 = first_r1 < hidden;
+            const std::size_t exp_base =
+                static_cast<std::size_t>(first_e) * static_cast<std::size_t>(hidden);
+            first_w0 = w + (exp_base + static_cast<std::size_t>(first_r0)) * row_cb;
+            first_s0 = ws + (exp_base + static_cast<std::size_t>(first_r0)) * row_sb;
+            first_w1 = w + (exp_base + static_cast<std::size_t>(first_r1)) * row_cb;
+            first_s1 = ws + (exp_base + static_cast<std::size_t>(first_r1)) * row_sb;
+            if (t < n_k_chunks) {
+                if (first_valid0) pre_rw0 = load_nvfp4_chunk<E>(first_w0, first_s0, t, wpol);
+                if (first_valid1) pre_rw1 = load_nvfp4_chunk<E>(first_w1, first_s1, t, wpol);
             }
             __syncthreads();
+        }
+        pdl_wait();
+        pdl_trigger();
+    }
+
+#pragma unroll 1
+    for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
+        int e = first_e;
+        int m_chunk = first_m_chunk;
+        int r0 = first_r0;
+        int r1 = first_r1;
+        bool valid0 = first_valid0;
+        bool valid1 = first_valid1;
+        const uint8_t* w0 = first_w0;
+        const uint8_t* s0 = first_s0;
+        const uint8_t* w1 = first_w1;
+        const uint8_t* s1 = first_s1;
+        Nvfp4Chunk rw0 = pre_rw0;
+        Nvfp4Chunk rw1 = pre_rw1;
+
+        if (!k_prestage_wl || work != static_cast<int>(blockIdx.x)) {
+            const int ch = work / n_row_tiles;
+            const int row_tile = work - ch * n_row_tiles;
+            e = pdl_load_gpu_relaxed_i32(&wl->chunk_exp[ch]);
+            const int start = pdl_load_gpu_relaxed_i32(&wl->chunk_start[ch]);
+            m_chunk = pdl_load_gpu_relaxed_i32(&wl->chunk_cnt[ch]);
+
+            if (tid < m_chunk) {
+                const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + tid]);
+                s_slot[tid] = sl;
+                s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            }
+            __syncthreads();
+
+            r0 = row_tile * 64 + wid * 16 + g;
+            r1 = r0 + 8;
+            valid0 = r0 < hidden;
+            valid1 = r1 < hidden;
+            const std::size_t exp_base =
+                static_cast<std::size_t>(e) * static_cast<std::size_t>(hidden);
+            w0 = w + (exp_base + static_cast<std::size_t>(r0)) * row_cb;
+            s0 = ws + (exp_base + static_cast<std::size_t>(r0)) * row_sb;
+            w1 = w + (exp_base + static_cast<std::size_t>(r1)) * row_cb;
+            s1 = ws + (exp_base + static_cast<std::size_t>(r1)) * row_sb;
+            rw0 = Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
+            rw1 = Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
+            if (t < n_k_chunks) {
+                if (valid0) rw0 = load_nvfp4_chunk<E>(w0, s0, t, wpol);
+                if (valid1) rw1 = load_nvfp4_chunk<E>(w1, s1, t, wpol);
+            }
+        }
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, 0, smem_x);
+#pragma unroll 1
+        for (int k_base = 0; k_base < inter; k_base += 128) {
+            __syncthreads();
+            const int k_next = k_base + 128;
+            const int c_next = (k_next >> 5) + t;
+            Nvfp4Chunk nrw0{make_uint4(0u, 0u, 0u, 0u), 0u};
+            Nvfp4Chunk nrw1{make_uint4(0u, 0u, 0u, 0u), 0u};
+            if (k_next < inter && c_next < n_k_chunks) {
+                if (valid0) nrw0 = load_nvfp4_chunk<E>(w0, s0, c_next, wpol);
+                if (valid1) nrw1 = load_nvfp4_chunk<E>(w1, s1, c_next, wpol);
+            }
             mma_nvfp4_bf16_u4(rw0, rw1, smem_x[0][g * 4 + t], smem_x[1][g * 4 + t],
                               smem_x[2][g * 4 + t], smem_x[3][g * 4 + t], acc);
-            __syncthreads();
+            if (k_next < inter) {
+                __syncthreads();
+                load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, k_next, smem_x);
+                rw0 = nrw0;
+                rw1 = nrw1;
+            }
         }
 
         const float wfac = ld_ro_weight_f32(wfactor + e);
@@ -1155,7 +1246,6 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
         }
         if (work + grid_x < total_work) __syncthreads();
     }
-    pdl_trigger();
 }
 
 template <class Epilogue>
@@ -1281,7 +1371,8 @@ inline void launch_down_nvfp4_bf16tc_combine_epilogue(const uint16_t* act, int m
 
 inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     const uint16_t* act, int m, const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
-    float* slots_f32, const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream) {
+    float* slots_f32, const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream,
+    bool prestage_wl = false) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = expert.w2_factor;
@@ -1289,12 +1380,16 @@ inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     const int n_row_tiles = (shape.hidden + 63) >> 6;
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_row_tiles, sms * 8));
-    dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
-        constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
-        CUDA_CHECK(pdl_launch(moe_down_nvfp4_bf16tc_slots_persistent_kernel<k_ev>, dim3(grid_x),
-                              dim3(128), 0, stream, policy.pdl, act, wl, wts, w, sc, wf,
-                              shape.hidden, shape.inter, slots_f32));
-    });
+    for_bools(
+        [&](auto evict_c, auto pre_c) {
+            constexpr l2::Evict k_ev =
+                std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
+            constexpr bool k_pre = std::decay_t<decltype(pre_c)>::value;
+            CUDA_CHECK(pdl_launch(moe_down_nvfp4_bf16tc_slots_persistent_kernel<k_ev, k_pre>,
+                                  dim3(grid_x), dim3(128), 0, stream, policy.pdl, act, wl, wts, w,
+                                  sc, wf, shape.hidden, shape.inter, slots_f32));
+        },
+        policy.l2_evict_first, prestage_wl);
 }
 
 template <class Epilogue>
@@ -1330,7 +1425,7 @@ inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, cons
                                                 const Nvfp4Worklist* wl, const float* wts,
                                                 const Expert& expert, float* slots_f32,
                                                 const LaunchPolicy& policy, const Shape& shape,
-                                                cudaStream_t stream) {
+                                                cudaStream_t stream, bool prestage_wl = false) {
     if (m <= k_max_decode_m && shape.top_k <= 8) {
         launch_down_nvfp4_bf16tc_combine_epilogue(act, m, idx, wts, expert, policy, shape, stream,
                                                   nvfp4_epilogue::StoreSlotsF32{slots_f32});
@@ -1338,7 +1433,7 @@ inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, cons
     }
     SEPPIA_CHECK(wl != nullptr, "moe::down_nvfp4_bf16tc_slots: wide decode requires worklist");
     launch_down_nvfp4_bf16tc_slots_persistent_impl(act, m, wl, wts, expert, slots_f32, policy,
-                                                   shape, stream);
+                                                   shape, stream, prestage_wl);
 }
 
 inline void launch_down_nvfp4_bf16tc_default_impl(

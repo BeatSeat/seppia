@@ -1282,7 +1282,8 @@ void Qwen4Runtime::upload_prefill_tokens_ring(std::span<const PrefillSlice> slic
 void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
                                  nn::Tensor<const __nv_bfloat16> in,
                                  nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
-                                 const kernels_q4::HcWriteSpec* hc_write) const {
+                                 const kernels_q4::HcWriteSpec* hc_write,
+                                 const QuantAct* prefill_act) const {
     if (hc_write != nullptr) {
         auto ws_sc = c.scope();
         const kernels::dense::Fp8A16Workspace fws =
@@ -1293,7 +1294,7 @@ void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
         }
         return;
     }
-    run_linear_bf16_prepared(c, w, in, out, in_q8_ready);
+    run_linear_bf16_prepared(c, w, in, out, in_q8_ready, prefill_act);
 }
 
 void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
@@ -1750,89 +1751,169 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         return out;
     }
 
-    auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
     bool out_q8 = false, norm_done = false, fused_conv_done = false, waited_ba = false;
-    if (!is_prefill && !c.is_measuring() && tokens == 1 && shape.head_dim == 128 &&
-        shape.conv_k == 4 && state_->gdn_norm_counters != nullptr &&
-        kernels::dense::can_prepare_q8_1(lw.gdn.out, 1)) {
-        if (par_ba) {
-            state_->join_event.wait(gdn_main_stream);
-            waited_ba = true;
-        }
-        const auto q8 = kernels::dense::q8_1_scratch();
-        if (kernels::gdn::recurrent_step_conv_norm_gated_q8(
-                shape, qkv_in, lw.gdn.conv_w, conv_s, a_ptr, b_ptr, lw.gdn.a_log, lw.gdn.dt_bias,
-                lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
-                state_->gdn_norm_counters, c.stream)) {
-            out_q8 = norm_done = fused_conv_done = true;
-        }
-    }
-
-    if (!c.is_measuring() && !fused_conv_done) {
+    const bool can_fused_prefill =
+        is_prefill && shape.head_dim == 128 && shape.conv_k == 4 && lw.gdn.conv_w != nullptr;
+    if (can_fused_prefill) {
+        auto wy_scope = c.scope();
+        int max_slice_tokens = 0;
         for (const PrefillSlotSlice& sl : slices) {
-            float* const conv_slot = gdn_conv_slot_ptr(*state_, gi, sl.slot_id);
-            kernels::gdn::conv1d_silu_strided(
-                row_ptr(qkv_in, sl.offset, qkv_stride), qkv_stride, lw.gdn.conv_w, conv_slot,
-                conv_slot, row_ptr(qkv_conv.data, sl.offset, qkv_dim), sl.tokens, qkv_dim,
-                shape.conv_k, c.stream, nullptr, -1, 0);
+            max_slice_tokens = std::max(max_slice_tokens, sl.tokens);
         }
-        if (par_ba && !waited_ba) state_->join_event.wait(gdn_main_stream);
-    }
-
-    const __nv_bfloat16* const q_ptr = qkv_conv.data;
-    const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
-    const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
-
-    if (!is_prefill) {
-        if (!c.is_measuring() && !fused_conv_done) {
-            if (kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens) &&
-                state_->gdn_norm_counters != nullptr) {
-                const auto q8 = kernels::dense::q8_1_scratch();
-                out_q8 = kernels::gdn::recurrent_step_fused_norm_gated_q8(
-                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
-                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in,
-                    z_stride, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
-                    state_->gdn_norm_counters, tokens, c.stream, nullptr, -1, 0, ba_stride);
-                norm_done = true;
-            } else {
-                kernels::gdn::recurrent_step_fused_snap16(
-                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
-                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
-                    tokens, c.stream, nullptr, -1, 0, ba_stride);
+        const std::size_t wy_bytes =
+            kernels::gdn::prefill_conv_workspace_bytes(shape, max_slice_tokens);
+        auto wy_buf = c.alloc_ws(wy_bytes);
+        if (!c.is_measuring()) {
+            for (const PrefillSlotSlice& sl : slices) {
+                float* const conv_slot = gdn_conv_slot_ptr(*state_, gi, sl.slot_id);
+                float* const rec_slot = gdn_rec_slot_ptr(*state_, gi, sl.slot_id);
+                kernels::gdn::prefill_conv(
+                    shape,
+                    {.qkv = row_ptr(qkv_in, sl.offset, qkv_stride),
+                     .qkv_stride = qkv_stride,
+                     .conv_w = lw.gdn.conv_w,
+                     .conv_state_in = conv_slot,
+                     .conv_state_out = conv_slot,
+                     .a = row_ptr(a_ptr, sl.offset, ba_stride),
+                     .b = row_ptr(b_ptr, sl.offset, ba_stride),
+                     .ba_stride = ba_stride,
+                     .a_log = lw.gdn.a_log,
+                     .dt_bias = lw.gdn.dt_bias,
+                     .a_is_neg_exp = lw.gdn.a_is_neg_exp,
+                     .state_in = rec_slot,
+                     .state_out = rec_slot,
+                     .out = row_ptr(core_out.data, sl.offset, val_dim),
+                     .tokens = sl.tokens,
+                     .sms = cfg_.facts.sms,
+                     .workspace = wy_buf.data,
+                     .workspace_bytes = wy_bytes},
+                    c.stream);
             }
         }
     } else {
-        auto g_buf = c.alloc<float>(tokens, shape.v_heads);
-        auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
-        const std::size_t wy_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
-        auto wy_buf =
-            wy_bytes > 0 ? c.alloc<uint8_t>(1, static_cast<int>(wy_bytes)) : nn::Tensor<uint8_t>{};
-        if (!c.is_measuring()) {
-            if (has_merged_ba && tokens > 1) {
-                kernels_q4::gdn_compute_gates_strided(ba.data, ba_stride, lw.gdn.a_log,
-                                                      lw.gdn.dt_bias, tokens, shape.v_heads,
-                                                      g_buf.data, beta_buf.data, c.stream,
-                                                      lw.gdn.a_is_neg_exp);
-            } else {
-                kernels::gdn::compute_gates(a.data, b.data, lw.gdn.a_log, lw.gdn.dt_bias, tokens,
-                                            shape.v_heads, g_buf.data, beta_buf.data, c.stream,
-                                            lw.gdn.a_is_neg_exp);
+        auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
+        if (!is_prefill && !c.is_measuring() && tokens == 1 && shape.head_dim == 128 &&
+            shape.conv_k == 4 && state_->gdn_norm_counters != nullptr &&
+            kernels::dense::can_prepare_q8_1(lw.gdn.out, 1)) {
+            if (par_ba) {
+                state_->join_event.wait(gdn_main_stream);
+                waited_ba = true;
             }
+            const auto q8 = kernels::dense::q8_1_scratch();
+            if (kernels::gdn::recurrent_step_conv_norm_gated_q8(
+                    shape, qkv_in, lw.gdn.conv_w, conv_s, a_ptr, b_ptr, lw.gdn.a_log,
+                    lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in, lw.gdn.norm_w,
+                    core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, c.stream)) {
+                out_q8 = norm_done = fused_conv_done = true;
+            }
+        }
+
+        if (!c.is_measuring() && !fused_conv_done) {
             for (const PrefillSlotSlice& sl : slices) {
-                float* const rec_slot = gdn_rec_slot_ptr(*state_, gi, sl.slot_id);
-                kernels::gdn::prefill(
-                    shape, row_ptr(q_ptr, sl.offset, qkv_dim), row_ptr(k_ptr, sl.offset, qkv_dim),
-                    row_ptr(v_ptr, sl.offset, qkv_dim), qkv_dim, qkv_dim, qkv_dim,
-                    row_ptr(g_buf.data, sl.offset, shape.v_heads),
-                    row_ptr(beta_buf.data, sl.offset, shape.v_heads), rec_slot, rec_slot,
-                    row_ptr(core_out.data, sl.offset, val_dim), sl.tokens, c.stream, wy_buf.data,
-                    wy_bytes);
+                float* const conv_slot = gdn_conv_slot_ptr(*state_, gi, sl.slot_id);
+                kernels::gdn::conv1d_silu_strided(
+                    row_ptr(qkv_in, sl.offset, qkv_stride), qkv_stride, lw.gdn.conv_w, conv_slot,
+                    conv_slot, row_ptr(qkv_conv.data, sl.offset, qkv_dim), sl.tokens, qkv_dim,
+                    shape.conv_k, c.stream, nullptr, -1, 0);
+            }
+            if (par_ba && !waited_ba) state_->join_event.wait(gdn_main_stream);
+        }
+
+        const __nv_bfloat16* const q_ptr = qkv_conv.data;
+        const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
+        const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
+
+        if (!is_prefill) {
+            if (!c.is_measuring() && !fused_conv_done) {
+                if (kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens) &&
+                    state_->gdn_norm_counters != nullptr) {
+                    const auto q8 = kernels::dense::q8_1_scratch();
+                    out_q8 = kernels::gdn::recurrent_step_fused_norm_gated_q8(
+                        shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                        lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in,
+                        z_stride, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
+                        state_->gdn_norm_counters, tokens, c.stream, nullptr, -1, 0, ba_stride);
+                    norm_done = true;
+                } else {
+                    kernels::gdn::recurrent_step_fused_snap16(
+                        shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                        lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s,
+                        core_out.data, tokens, c.stream, nullptr, -1, 0, ba_stride);
+                }
+            }
+        } else {
+            auto g_buf = c.alloc<float>(tokens, shape.v_heads);
+            auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
+            const std::size_t wy_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
+            auto wy_buf = wy_bytes > 0 ? c.alloc_ws(wy_bytes) : nn::Workspace{};
+            if (!c.is_measuring()) {
+                if (has_merged_ba && tokens > 1) {
+                    kernels_q4::gdn_compute_gates_strided(ba.data, ba_stride, lw.gdn.a_log,
+                                                          lw.gdn.dt_bias, tokens, shape.v_heads,
+                                                          g_buf.data, beta_buf.data, c.stream,
+                                                          lw.gdn.a_is_neg_exp);
+                } else {
+                    kernels::gdn::compute_gates(a.data, b.data, lw.gdn.a_log, lw.gdn.dt_bias,
+                                                tokens, shape.v_heads, g_buf.data, beta_buf.data,
+                                                c.stream, lw.gdn.a_is_neg_exp);
+                }
+                for (const PrefillSlotSlice& sl : slices) {
+                    float* const rec_slot = gdn_rec_slot_ptr(*state_, gi, sl.slot_id);
+                    kernels::gdn::prefill(
+                        shape, row_ptr(q_ptr, sl.offset, qkv_dim),
+                        row_ptr(k_ptr, sl.offset, qkv_dim), row_ptr(v_ptr, sl.offset, qkv_dim),
+                        qkv_dim, qkv_dim, qkv_dim, row_ptr(g_buf.data, sl.offset, shape.v_heads),
+                        row_ptr(beta_buf.data, sl.offset, shape.v_heads), rec_slot, rec_slot,
+                        row_ptr(core_out.data, sl.offset, val_dim), sl.tokens, c.stream,
+                        wy_buf.data, wy_bytes);
+                }
             }
         }
     }
 
+    QuantAct qx_out{};
+    const bool use_strided_z = merged_qkvz && tokens > 1;
+    const bool can_fused_out_quant =
+        is_prefill && hc_write == nullptr && !norm_done && shape.head_dim == 128 &&
+        (shape.v_heads == 8 || shape.v_heads == 16 || shape.v_heads == 32 || shape.v_heads == 64) &&
+        tokens > kernels::dense::k_max_decode_m &&
+        !kernels::dense::supports_bf16_row1_dot(lw.gdn.out) &&
+        !kernels::dense::supports_block_gemm_120a(lw.gdn.out, tokens, cfg_.facts,
+                                                  cfg_.profile.precision.paths) &&
+        !kernels::dense::supports_mx_mma(lw.gdn.out, tokens, cfg_.facts,
+                                         cfg_.profile.precision.paths) &&
+        !kernels::dense::supports_fp8_a16(lw.gdn.out, tokens) &&
+        !kernels::dense::supports_gemv(lw.gdn.out, tokens);
+    const bool want_fp8_out =
+        can_fused_out_quant && cfg_.facts.has_fp8 &&
+        (can_prefill_native_fp8(lw.gdn.out, tokens) || can_prefill_quant_dense(lw.gdn.out, tokens));
+    const bool want_i8_out =
+        can_fused_out_quant && !want_fp8_out && use_prefill_w8a8(lw.gdn.out, tokens, cfg_.facts);
+    if (want_fp8_out) {
+        const int m_pad = math::align_up(tokens, 16);
+        auto out_fp8 = c.alloc<uint8_t>(m_pad, val_dim);
+        auto out_sc = c.alloc<float>(m_pad, 1);
+        if (!c.is_measuring()) {
+            kernels::gdn::rms_norm_gated_sigmoid_quant_fp8(
+                core_out.data, z_in, use_strided_z ? z_stride : val_dim, lw.gdn.norm_w, tokens,
+                m_pad, shape.v_heads, shape.head_dim, shape.rms_eps, out_fp8.data, out_sc.data,
+                c.stream);
+        }
+        qx_out = {out_fp8.data, out_sc.data, 0, tokens, m_pad, val_dim, true, false, false, true};
+        norm_done = true;
+    } else if (want_i8_out) {
+        auto out_i8 = c.alloc<int8_t>(tokens, val_dim);
+        auto out_sc = c.alloc<float>(tokens, 1);
+        if (!c.is_measuring()) {
+            kernels::gdn::rms_norm_gated_sigmoid_quant_int8(
+                core_out.data, z_in, use_strided_z ? z_stride : val_dim, lw.gdn.norm_w, tokens,
+                shape.v_heads, shape.head_dim, shape.rms_eps, out_i8.data, out_sc.data, c.stream);
+        }
+        qx_out = {out_i8.data, out_sc.data, 0, tokens, tokens, val_dim, false, false, false, true};
+        norm_done = true;
+    }
+
     if (!c.is_measuring() && !norm_done) {
-        const bool use_strided_z = merged_qkvz && tokens > 1;
         if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
             const auto q8 = kernels::dense::q8_1_scratch();
             out_q8 = use_strided_z
@@ -1853,7 +1934,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
-    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write);
+    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr);
     return out;
 }
 

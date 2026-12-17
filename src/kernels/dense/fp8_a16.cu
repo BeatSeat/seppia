@@ -123,6 +123,7 @@ fp8_proj_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                     ? l2::ld_stream_u2_256b<Evict>(wrp + static_cast<std::size_t>(lane) * 8u, wpol)
                     : make_uint2(0u, 0u);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     const __nv_bfloat16* const xbase =
         pdl_coherent(xin) + static_cast<std::size_t>(in_idx) * M * cols;
@@ -157,7 +158,6 @@ fp8_proj_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
         cur = nxt;
     }
 
-    pdl_launch_dependents();
     const float sc = ld_ro_weight_f32(scales + wr);
 #pragma unroll
     for (int m = 0; m < M; ++m) {
@@ -186,6 +186,7 @@ fp8_proj_conv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sc
                     ? l2::ld_stream_u2_256b<Evict>(wrp + static_cast<std::size_t>(lane) * 8u, wpol)
                     : make_uint2(0u, 0u);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     const __nv_bfloat16* const act = pdl_coherent(x);
     float acc[M] = {};
@@ -219,7 +220,6 @@ fp8_proj_conv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sc
         cur = nxt;
     }
 
-    pdl_launch_dependents();
     const float sc = ld_ro_weight_f32(scales + c);
     float vals[M];
 #pragma unroll

@@ -70,16 +70,16 @@ void dispatch_up_with_wl(const uint16_t* x_bf16, int m, const int32_t* idx, cons
 void dispatch_down_slots_with_wl(const uint16_t* act_bf16, int m, const int32_t* idx,
                                  const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
                                  float* slots_f32, const LaunchPolicy& policy, const Shape& shape,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, bool prestage_wl = false) {
 #ifdef SEPPIA_HAS_SM120A
     if (policy.block_scaled_mma) {
         detail::down_nvfp4_bf16tc_slots_120a(act_bf16, m, idx, wl, wts, expert, slots_f32, policy,
-                                             shape, stream);
+                                             shape, stream, prestage_wl);
         return;
     }
 #endif
     launch_down_nvfp4_bf16tc_slots_impl(act_bf16, m, idx, wl, wts, expert, slots_f32, policy, shape,
-                                        stream);
+                                        stream, prestage_wl);
 }
 
 }  // namespace
@@ -257,7 +257,7 @@ const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* i
     dispatch_up_with_wl(x_bf16, m, idx, expert, act_bf16, need_wl ? wl : nullptr, policy, shape,
                         stream, delta_gu);
     dispatch_down_slots_with_wl(act_bf16, m, idx, need_wl ? wl : nullptr, wts, expert, slots_f32,
-                                policy, shape, stream);
+                                policy, shape, stream, need_wl);
     return slots_f32;
 }
 

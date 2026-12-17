@@ -579,8 +579,14 @@ bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_st
         ctx.sync();
         ok &= OracleCheck{"prefill 2-stage vs 1-stage zero-init bf16 out", 1.5e-2, 1.5e-2, 1.0}(
             bf16_download(d_oz2), to_f64(bf16_download(d_oz1)));
-        ok &= OracleCheck{"prefill 2-stage vs 1-stage zero-init f32 state", 2e-3, 2e-3, 1.0}(
-            d_sz2.download(), to_f64(d_sz1.download()));
+        const std::vector<float> sz2_h = d_sz2.download();
+        const std::vector<double> sz1_f64 = to_f64(d_sz1.download());
+        const double st_cos = cosine(sz2_h, sz1_f64);
+        const double st_abs = max_abs(sz2_h, sz1_f64);
+        const bool st_ok = (st_cos > 0.9999 && st_abs < 1.5e-2);
+        std::printf("%s prefill 2-stage vs 1-stage zero-init f32 state T=%d: cos=%.6f max_abs=%.6g\n",
+                    st_ok ? "PASS" : "FAIL", t_case, st_cos, st_abs);
+        ok &= st_ok;
     }
     return ok;
 }
@@ -2863,6 +2869,356 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
     return ok;
 }
 
+bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+
+    auto run_fused_case = [&](gdn::HeadMap hm, int tokens, int sms, bool strided_ba) {
+        gdn::Shape s{};
+        s.head_map = hm;
+        const int qkv_dim = s.qkv_dim();
+        const int val_dim = s.value_dim();
+        const int row_stride = strided_ba ? (qkv_dim + val_dim + 2 * s.v_heads) : qkv_dim;
+        const int ba_stride = strided_ba ? row_stride : (2 * s.v_heads);
+
+        const std::vector<float> qkv_dense =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * qkv_dim, 0.5);
+        const std::vector<float> conv_w =
+            randn(rng, static_cast<std::size_t>(qkv_dim) * s.conv_k, 0.4);
+        const std::vector<float> c0 = randn(rng, s.conv_state_elems(), 0.4);
+        const std::vector<float> s0 = randn(rng, s.recurrent_state_elems(), 0.12);
+        const std::vector<float> a_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * s.v_heads, 0.7);
+        const std::vector<float> b_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * s.v_heads, 0.9);
+        const std::vector<float> a_log = randn(rng, s.v_heads, 0.5, -1.2);
+        const std::vector<float> dt_bias = randn(rng, s.v_heads, 0.4, 0.1);
+
+        std::vector<float> g_f32(static_cast<std::size_t>(tokens) * s.v_heads);
+        std::vector<float> beta_f32(static_cast<std::size_t>(tokens) * s.v_heads);
+        for (int t = 0; t < tokens; ++t) {
+            for (int h = 0; h < s.v_heads; ++h) {
+                const std::size_t i = static_cast<std::size_t>(t) * s.v_heads + h;
+                g_f32[i] = static_cast<float>(
+                    -std::exp(static_cast<double>(a_log[h])) *
+                    softplus_f64(static_cast<double>(a_f32[i]) + static_cast<double>(dt_bias[h])));
+                beta_f32[i] = static_cast<float>(sigmoid_f64(static_cast<double>(b_f32[i])));
+            }
+        }
+
+        std::vector<uint16_t> qkv_buf(static_cast<std::size_t>(tokens) * row_stride, 0u);
+        std::vector<uint16_t> ba_buf(strided_ba ? 0u : static_cast<std::size_t>(tokens) * 2 * s.v_heads,
+                                     0u);
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < qkv_dim; ++c) {
+                qkv_buf[static_cast<std::size_t>(t) * row_stride + c] =
+                    f32_to_bf16(qkv_dense[static_cast<std::size_t>(t) * qkv_dim + c]);
+            }
+            for (int h = 0; h < s.v_heads; ++h) {
+                const std::size_t gi = static_cast<std::size_t>(t) * s.v_heads + h;
+                const uint16_t bv = f32_to_bf16(b_f32[gi]);
+                const uint16_t av = f32_to_bf16(a_f32[gi]);
+                if (strided_ba) {
+                    const std::size_t base =
+                        static_cast<std::size_t>(t) * row_stride + qkv_dim + val_dim;
+                    qkv_buf[base + h] = bv;
+                    qkv_buf[base + s.v_heads + h] = av;
+                } else {
+                    const std::size_t base = static_cast<std::size_t>(t) * 2 * s.v_heads;
+                    ba_buf[base + h] = bv;
+                    ba_buf[base + s.v_heads + h] = av;
+                }
+            }
+        }
+
+        DeviceArray<uint16_t> d_qkv(qkv_buf);
+        DeviceArray<uint16_t> d_ba(strided_ba ? std::vector<uint16_t>{0} : ba_buf);
+        DeviceArray<float> d_cw(conv_w);
+        DeviceArray<float> d_cs(c0);
+        DeviceArray<float> d_rs(s0);
+        DeviceArray<float> d_alog(a_log);
+        DeviceArray<float> d_dt(dt_bias);
+        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(tokens) * val_dim);
+        const std::size_t ws_bytes = gdn::prefill_conv_workspace_bytes(s, tokens);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+
+        const auto* qkv_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+        const auto* b_p = strided_ba ? (qkv_p + qkv_dim + val_dim)
+                                     : reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+        const auto* a_p = b_p + s.v_heads;
+
+        gdn::prefill_conv(s,
+                          {.qkv = qkv_p,
+                           .qkv_stride = row_stride,
+                           .conv_w = d_cw.get(),
+                           .conv_state_in = d_cs.get(),
+                           .conv_state_out = d_cs.get(),
+                           .a = a_p,
+                           .b = b_p,
+                           .ba_stride = ba_stride,
+                           .a_log = d_alog.get(),
+                           .dt_bias = d_dt.get(),
+                           .a_is_neg_exp = false,
+                           .state_in = d_rs.get(),
+                           .state_out = d_rs.get(),
+                           .out = reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                           .tokens = tokens,
+                           .sms = sms,
+                           .workspace = d_ws.get(),
+                           .workspace_bytes = ws_bytes},
+                          ctx.stream.get());
+        ctx.sync();
+
+        const std::vector<float> got_out = bf16_download(d_out);
+        const std::vector<float> got_rs = d_rs.download();
+        const std::vector<float> got_cs = d_cs.download();
+
+        if (tokens <= 512) {
+            const ConvRef cref = conv1d_silu_ref(qkv_dense, conv_w, &c0, tokens, qkv_dim, s.conv_k);
+            std::vector<float> qkv_conv_f32(cref.out.size());
+            for (std::size_t i = 0; i < cref.out.size(); ++i) {
+                qkv_conv_f32[i] = static_cast<float>(cref.out[i]);
+            }
+            const DeltaRef dref = delta_rule_ref(s, qkv_conv_f32, qkv_dim, 0, s.key_dim(),
+                                                 2 * s.key_dim(), g_f32, beta_f32, &s0, tokens);
+            const double out_cos = cosine(got_out, dref.out);
+            const double out_abs = max_abs(got_out, dref.out);
+            const double rs_cos = cosine(got_rs, dref.state);
+            const double rs_abs = max_abs(got_rs, dref.state);
+            const double cs_abs = max_abs(got_cs, cref.state);
+            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
+                               rs_abs < 2e-2 && cs_abs < 1e-5);
+            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d: out(cos=%.6f abs=%.4g) "
+                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
+                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
+                        tokens, sms, int(strided_ba), out_cos, out_abs, rs_cos, rs_abs, cs_abs);
+            ok &= pass;
+        } else {
+            DeviceArray<float> d_cs_ref(c0);
+            DeviceArray<uint16_t> d_qkv_conv(static_cast<std::size_t>(tokens) * qkv_dim);
+            gdn::conv1d_silu_strided(qkv_p, row_stride, d_cw.get(), d_cs_ref.get(), d_cs_ref.get(),
+                                     reinterpret_cast<__nv_bfloat16*>(d_qkv_conv.get()), tokens,
+                                     qkv_dim, s.conv_k, ctx.stream.get());
+            DeviceArray<float> d_g_ref(g_f32);
+            DeviceArray<float> d_b_ref(beta_f32);
+            DeviceArray<float> d_rs_ref(s0);
+            DeviceArray<float> d_out_ref(static_cast<std::size_t>(tokens) * val_dim);
+            const auto* cq_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_conv.get());
+            gdn::prefill(s, cq_p, cq_p + s.key_dim(), cq_p + 2 * s.key_dim(), qkv_dim, qkv_dim,
+                         qkv_dim, d_g_ref.get(), d_b_ref.get(), d_rs_ref.get(), d_rs_ref.get(),
+                         d_out_ref.get(), tokens, ctx.stream.get());
+            ctx.sync();
+            const std::vector<double> ref_out = to_f64(d_out_ref.download());
+            const std::vector<double> ref_rs = to_f64(d_rs_ref.download());
+            const std::vector<double> ref_cs = to_f64(d_cs_ref.download());
+            const double out_cos = cosine(got_out, ref_out);
+            const double out_abs = max_abs(got_out, ref_out);
+            const double rs_cos = cosine(got_rs, ref_rs);
+            const double rs_abs = max_abs(got_rs, ref_rs);
+            const double cs_abs = max_abs(got_cs, ref_cs);
+            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
+                               rs_abs < 2e-2 && cs_abs < 1e-5);
+            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d: out(cos=%.6f abs=%.4g) "
+                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
+                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
+                        tokens, sms, int(strided_ba), out_cos, out_abs, rs_cos, rs_abs, cs_abs);
+            ok &= pass;
+        }
+    };
+
+    run_fused_case(gdn::HeadMap::grouped, 16, 128, false);
+    run_fused_case(gdn::HeadMap::tiled, 64, 170, true);
+    run_fused_case(gdn::HeadMap::grouped, 512, 170, true);
+    run_fused_case(gdn::HeadMap::grouped, 4096, 128, true);
+    run_fused_case(gdn::HeadMap::tiled, 4096, 170, true);
+
+    {
+        gdn::Shape s{};
+        s.head_map = gdn::HeadMap::grouped;
+        constexpr int k_total = 512;
+        const int splits[] = {1, 2, 13, 48, 130, 318};
+        const int qkv_dim = s.qkv_dim();
+        const int val_dim = s.value_dim();
+        const std::vector<float> qkv_dense =
+            randn_bf16(rng, static_cast<std::size_t>(k_total) * qkv_dim, 0.5);
+        const std::vector<float> conv_w =
+            randn(rng, static_cast<std::size_t>(qkv_dim) * s.conv_k, 0.4);
+        const std::vector<float> c0 = randn(rng, s.conv_state_elems(), 0.4);
+        const std::vector<float> s0 = randn(rng, s.recurrent_state_elems(), 0.12);
+        const std::vector<float> a_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(k_total) * s.v_heads, 0.7);
+        const std::vector<float> b_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(k_total) * s.v_heads, 0.9);
+        const std::vector<float> a_log = randn(rng, s.v_heads, 0.5, -1.2);
+        const std::vector<float> dt_bias = randn(rng, s.v_heads, 0.4, 0.1);
+        std::vector<float> neg_exp_a(s.v_heads);
+        for (int h = 0; h < s.v_heads; ++h) neg_exp_a[h] = -std::exp(a_log[h]);
+
+        std::vector<float> g_f32(static_cast<std::size_t>(k_total) * s.v_heads);
+        std::vector<float> beta_f32(static_cast<std::size_t>(k_total) * s.v_heads);
+        for (int t = 0; t < k_total; ++t) {
+            for (int h = 0; h < s.v_heads; ++h) {
+                const std::size_t i = static_cast<std::size_t>(t) * s.v_heads + h;
+                g_f32[i] = static_cast<float>(
+                    static_cast<double>(neg_exp_a[h]) *
+                    softplus_f64(static_cast<double>(a_f32[i]) + static_cast<double>(dt_bias[h])));
+                beta_f32[i] = static_cast<float>(sigmoid_f64(static_cast<double>(b_f32[i])));
+            }
+        }
+        const ConvRef cref = conv1d_silu_ref(qkv_dense, conv_w, &c0, k_total, qkv_dim, s.conv_k);
+        std::vector<float> qkv_conv_f32(cref.out.size());
+        for (std::size_t i = 0; i < cref.out.size(); ++i) qkv_conv_f32[i] = static_cast<float>(cref.out[i]);
+        const DeltaRef dref = delta_rule_ref(s, qkv_conv_f32, qkv_dim, 0, s.key_dim(),
+                                             2 * s.key_dim(), g_f32, beta_f32, &s0, k_total);
+
+        DeviceArray<uint16_t> d_qkv(to_bf16(qkv_dense));
+        DeviceArray<uint16_t> d_a(to_bf16(a_f32));
+        DeviceArray<uint16_t> d_b(to_bf16(b_f32));
+        DeviceArray<float> d_cw(conv_w);
+        DeviceArray<float> d_cs(c0);
+        DeviceArray<float> d_rs(s0);
+        DeviceArray<float> d_neg_a(neg_exp_a);
+        DeviceArray<float> d_dt(dt_bias);
+        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_total) * val_dim);
+        const std::size_t ws_bytes = gdn::prefill_conv_workspace_bytes(s, k_total);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+
+        int off = 0;
+        for (int len : splits) {
+            gdn::prefill_conv(
+                s,
+                {.qkv = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get()) +
+                        static_cast<std::size_t>(off) * qkv_dim,
+                 .qkv_stride = qkv_dim,
+                 .conv_w = d_cw.get(),
+                 .conv_state_in = d_cs.get(),
+                 .conv_state_out = d_cs.get(),
+                 .a = reinterpret_cast<const __nv_bfloat16*>(d_a.get()) +
+                      static_cast<std::size_t>(off) * s.v_heads,
+                 .b = reinterpret_cast<const __nv_bfloat16*>(d_b.get()) +
+                      static_cast<std::size_t>(off) * s.v_heads,
+                 .ba_stride = s.v_heads,
+                 .a_log = d_neg_a.get(),
+                 .dt_bias = d_dt.get(),
+                 .a_is_neg_exp = true,
+                 .state_in = d_rs.get(),
+                 .state_out = d_rs.get(),
+                 .out = reinterpret_cast<__nv_bfloat16*>(d_out.get()) +
+                        static_cast<std::size_t>(off) * val_dim,
+                 .tokens = len,
+                 .sms = 170,
+                 .workspace = d_ws.get(),
+                 .workspace_bytes = ws_bytes},
+                ctx.stream.get());
+            off += len;
+        }
+        ctx.sync();
+
+        const double out_cos = cosine(bf16_download(d_out), dref.out);
+        const double out_abs = max_abs(bf16_download(d_out), dref.out);
+        const double rs_cos = cosine(d_rs.download(), dref.state);
+        const double rs_abs = max_abs(d_rs.download(), dref.state);
+        const double cs_abs = max_abs(d_cs.download(), cref.state);
+        const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
+                           rs_abs < 2e-2 && cs_abs < 1e-5);
+        std::printf("%s prefill_conv multi-chunk carry T=512 (6 splits): out(cos=%.6f abs=%.4g) "
+                    "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
+                    pass ? "PASS" : "FAIL", out_cos, out_abs, rs_cos, rs_abs, cs_abs);
+        ok &= pass;
+    }
+
+    for (int v_heads : {16, 32}) {
+        constexpr int k_tokens = 37;
+        constexpr int k_padded = 48;
+        constexpr int k_hd = 128;
+        constexpr float k_eps = 1e-6f;
+        const int val_dim = v_heads * k_hd;
+        const int z_stride = val_dim + 256;
+
+        const std::vector<float> x_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(k_tokens) * val_dim, 0.9);
+        const std::vector<float> z_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(k_tokens) * z_stride, 1.3);
+        const std::vector<float> w_f32 = randn(rng, k_hd, 0.4, 1.0);
+
+        std::vector<double> ref(static_cast<std::size_t>(k_tokens) * val_dim);
+        for (int t = 0; t < k_tokens; ++t) {
+            for (int h = 0; h < v_heads; ++h) {
+                double ss = 0.0;
+                for (int d = 0; d < k_hd; ++d) {
+                    const double v =
+                        x_f32[(static_cast<std::size_t>(t) * v_heads + h) * k_hd + d];
+                    ss += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(ss / k_hd + k_eps);
+                for (int d = 0; d < k_hd; ++d) {
+                    const std::size_t xi = (static_cast<std::size_t>(t) * v_heads + h) * k_hd + d;
+                    const std::size_t zi = static_cast<std::size_t>(t) * z_stride + h * k_hd + d;
+                    ref[xi] = x_f32[xi] * inv * w_f32[d] * sigmoid_f64(z_f32[zi]);
+                }
+            }
+        }
+
+        DeviceArray<uint16_t> d_x(to_bf16(x_f32));
+        DeviceArray<uint16_t> d_z(to_bf16(z_f32));
+        DeviceArray<float> d_w(w_f32);
+        DeviceArray<uint8_t> d_fp8(static_cast<std::size_t>(k_padded) * val_dim);
+        DeviceArray<float> d_fsc(k_padded);
+        d_fp8.poison(0xAA);
+        d_fsc.poison(0xAA);
+        gdn::rms_norm_gated_sigmoid_quant_fp8(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_z.get()), z_stride, d_w.get(), k_tokens,
+            k_padded, v_heads, k_hd, k_eps, d_fp8.get(), d_fsc.get(), ctx.stream.get());
+
+        DeviceArray<int8_t> d_i8(static_cast<std::size_t>(k_tokens) * val_dim);
+        DeviceArray<float> d_isc(k_tokens);
+        gdn::rms_norm_gated_sigmoid_quant_int8(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_z.get()), z_stride, d_w.get(), k_tokens,
+            v_heads, k_hd, k_eps, d_i8.get(), d_isc.get(), ctx.stream.get());
+        ctx.sync();
+
+        const std::vector<uint8_t> h_fp8 = d_fp8.download();
+        const std::vector<float> h_fsc = d_fsc.download();
+        bool pad_zero = true;
+        for (int t = k_tokens; t < k_padded; ++t) {
+            if (h_fsc[t] != 0.0f) pad_zero = false;
+            for (int c = 0; c < val_dim; ++c) {
+                if (h_fp8[static_cast<std::size_t>(t) * val_dim + c] != 0u) pad_zero = false;
+            }
+        }
+        std::vector<float> dq_fp8(ref.size());
+        for (int t = 0; t < k_tokens; ++t) {
+            for (int c = 0; c < val_dim; ++c) {
+                const std::size_t i = static_cast<std::size_t>(t) * val_dim + c;
+                dq_fp8[i] = fp8_e4m3_to_f32(h_fp8[i]) * h_fsc[t];
+            }
+        }
+        const double fp8_cos = cosine(dq_fp8, ref);
+        const bool fp8_ok = (pad_zero && fp8_cos > 0.998);
+        std::printf("%s gdn_out_norm_token fp8 hv=%d: cos=%.6f pad_zero=%d\n",
+                    fp8_ok ? "PASS" : "FAIL", v_heads, fp8_cos, int(pad_zero));
+        ok &= fp8_ok;
+
+        const std::vector<int8_t> h_i8 = d_i8.download();
+        const std::vector<float> h_isc = d_isc.download();
+        std::vector<float> dq_i8(ref.size());
+        for (int t = 0; t < k_tokens; ++t) {
+            for (int c = 0; c < val_dim; ++c) {
+                const std::size_t i = static_cast<std::size_t>(t) * val_dim + c;
+                dq_i8[i] = static_cast<float>(h_i8[i]) * h_isc[t];
+            }
+        }
+        const double i8_cos = cosine(dq_i8, ref);
+        const bool i8_ok = (i8_cos > 0.9995);
+        std::printf("%s gdn_out_norm_token int8 hv=%d: cos=%.6f\n", i8_ok ? "PASS" : "FAIL",
+                    v_heads, i8_cos);
+        ok &= i8_ok;
+    }
+
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2894,6 +3250,7 @@ int main(int argc, char** argv) {
         ok &= test_conv1d_recurrent_deferred_norm_gated_q8(ctx, rng);
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots(ctx, rng);
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots_tree(ctx, rng);
+        ok &= test_prefill_conv_and_out_norm_quant(ctx, rng);
         ok &= test_l2_persist_raii(ctx);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);

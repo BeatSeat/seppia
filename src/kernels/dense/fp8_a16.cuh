@@ -451,6 +451,7 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
     Pack cur_pack[RowsPerWarp];
     if (p_beg < p_end) load_phase(p_beg, cur_pack);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     const __nv_bfloat16* const act = pdl_coherent(x);
 #pragma unroll 1
@@ -471,7 +472,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
         const float sum4 = warp_sum4(acc0[0] + acc1[0], acc0[1] + acc1[1],
                                      acc0[2] + acc1[2], acc0[3] + acc1[3], lane);
         if constexpr (k_gated_mix && KSplit == 1) {
-            pdl_launch_dependents();
             if (!row_valid[0]) return;
             const int s = lane >> 3;
             float sig = 0.0f;
@@ -520,7 +520,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
             for (int lr = 0; lr < RowsPerWarp; ++lr) sm_red[k_slice][row_warp][lr] = totals[lr];
         }
         __syncthreads();
-        pdl_launch_dependents();
         if (k_slice != 0) return;
 #pragma unroll
         for (int lr = 0; lr < RowsPerWarp; ++lr) {
@@ -529,8 +528,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
             for (int ks = 1; ks < KSplit; ++ks) s += sm_red[ks][row_warp][lr];
             totals[lr] = s;
         }
-    } else {
-        pdl_launch_dependents();
     }
 
     if constexpr (k_pair) {
@@ -747,6 +744,7 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
 
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
     const __nv_bfloat16* const act_coh = pdl_coherent(x);
 
     if (g_beg < g_end) {
@@ -796,7 +794,6 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     if (warp != 0) return;
 
