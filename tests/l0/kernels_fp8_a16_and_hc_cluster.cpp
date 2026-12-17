@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/moe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 
@@ -696,6 +697,334 @@ bool test_hc_cluster_nan_smem_poison_stress(const GpuContext& ctx, Rng& rng,
     return true;
 }
 
+bool check_parity(const char* what, const std::vector<float>& got, const std::vector<double>& ref,
+                  double max_abs_bar, double min_cos_bar) {
+    SEPPIA_TEST_CHECK(got.size() == ref.size());
+    double max_abs = 0.0;
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double g = static_cast<double>(got[i]);
+        const double r = ref[i];
+        SEPPIA_TEST_CHECK(std::isfinite(g) && std::isfinite(r));
+        max_abs = std::max(max_abs, std::abs(g - r));
+        dot += g * r;
+        na += g * g;
+        nb += r * r;
+    }
+    const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+    const bool ok = (max_abs <= max_abs_bar) && (cos_sim >= min_cos_bar);
+    std::printf("%s %s: n=%zu max_abs=%.6f (bar=%.4f) cos=%.7f (bar=%.4f)\n", ok ? "PASS" : "FAIL",
+                what, got.size(), max_abs, max_abs_bar, cos_sim, min_cos_bar);
+    return ok;
+}
+
+bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_h = q4::k_hidden;
+    constexpr int k_s = q4::k_hc_count;
+    constexpr int k_w = k_h * k_s;
+    constexpr int k_lo = q4::k_hc_lowrank;
+    constexpr float k_eps = 1e-6f;
+
+    const auto norm_h = randn(rng, sz(k_w), 0.5);
+    DeviceArray<float> d_norm(norm_h);
+
+    const std::vector<weights::DenseFormat> fmts =
+        ctx.facts.has_fp8
+            ? std::vector<weights::DenseFormat>{weights::DenseFormat::fp8,
+                                                weights::DenseFormat::int8,
+                                                weights::DenseFormat::bf16}
+            : std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
+                                                weights::DenseFormat::bf16};
+
+    for (weights::DenseFormat fmt : fmts) {
+        const DenseMat w_up = make_dense(rng, k_w, k_lo, fmt, 0.04);
+        const weights::Dense w_up_d = w_up.desc();
+        SEPPIA_TEST_CHECK(
+            q4k::supports_hc_up_pre_mix_prefill(w_up_d, k_h, k_s, k_lo, ctx.facts));
+
+        for (int m : {64, 70, 128, 193}) {
+            if (fmt != weights::DenseFormat::fp8 && (m == 70 || m == 193)) continue;
+            const auto hc_h = randn_bf16(rng, sz(m, k_w), 0.6);
+            const auto raw_lo_h = randn_bf16(rng, sz(m, k_lo), 0.8);
+            DeviceArray<uint16_t> d_hc(to_bf16(hc_h));
+            DeviceArray<uint16_t> d_raw_lo(to_bf16(raw_lo_h));
+            DeviceArray<float> d_rs(sz(m, k_s));
+            DeviceArray<uint16_t> d_mixed_fused(sz(m, k_h));
+            constexpr int k_num_taps = 4;
+            constexpr int k_tap_slot = 2;
+            DeviceArray<uint16_t> d_taps(sz(m, k_num_taps * k_h));
+
+            q4k::HcReadPrefillArgs ra{};
+            ra.hc_state_ro = reinterpret_cast<const __nv_bfloat16*>(d_hc.get());
+            ra.tokens = m;
+            ra.hidden = k_h;
+            ra.hc_count = k_s;
+            ra.eps = k_eps;
+            ra.next_norm_w = d_norm.get();
+            ra.rs_out = d_rs.get();
+            ra.quant_mode = q4k::HcPrefillQuant::none;
+            q4k::hc_read_prefill(ra, ctx.stream.get());
+
+            if (fmt == weights::DenseFormat::bf16) {
+                DeviceArray<uint16_t> d_lo(sz(m, k_lo));
+                q4k::hc_silu_div_and_inject(reinterpret_cast<const __nv_bfloat16*>(d_raw_lo.get()),
+                                            nullptr, reinterpret_cast<__nv_bfloat16*>(d_lo.get()),
+                                            nullptr, m, k_lo, k_s, false, ctx.stream.get());
+                q4k::hc_up_pre_mix_prefill(
+                    d_lo.get(), nullptr, w_up_d,
+                    reinterpret_cast<const __nv_bfloat16*>(d_hc.get()), d_rs.get(), d_norm.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_mixed_fused.get()), m, k_h, k_s, k_lo,
+                    ctx.stream.get(), d_taps.get(), k_num_taps, k_tap_slot);
+            } else {
+                const bool is_fp8 = (fmt == weights::DenseFormat::fp8);
+                DeviceArray<uint8_t> d_lq(sz(m, k_lo));
+                DeviceArray<float> d_ls(sz(m));
+                q4k::hc_silu_div_quant(reinterpret_cast<const __nv_bfloat16*>(d_raw_lo.get()),
+                                       k_lo, d_lq.get(), d_ls.get(), nullptr, m, k_lo, k_s, false,
+                                       is_fp8, ctx.stream.get());
+                q4k::hc_up_pre_mix_prefill(
+                    d_lq.get(), d_ls.get(), w_up_d,
+                    reinterpret_cast<const __nv_bfloat16*>(d_hc.get()), d_rs.get(), d_norm.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_mixed_fused.get()), m, k_h, k_s, k_lo,
+                    ctx.stream.get(), d_taps.get(), k_num_taps, k_tap_slot);
+            }
+            ctx.sync();
+
+            // Unfused FP64 oracle: grouped RMSNorm -> silu(raw_lo / 4) -> w_up -> sigmoid -> mix.
+            std::vector<float> lo_ref(sz(m, k_lo));
+            for (std::size_t i = 0; i < lo_ref.size(); ++i) {
+                lo_ref[i] = static_cast<float>(silu_f64(static_cast<double>(raw_lo_h[i]) * 0.25));
+            }
+            const auto gate_ref = dense_ref(w_up, lo_ref, m);
+            std::vector<double> mixed_ref(sz(m, k_h), 0.0);
+            for (int t = 0; t < m; ++t) {
+                double rs[k_s];
+                for (int c = 0; c < k_s; ++c) {
+                    double ss = 0.0;
+                    for (int d = 0; d < k_h; ++d) {
+                        const double v = hc_h[sz(t, k_w) + sz(c, k_h) + sz(d)];
+                        ss += v * v;
+                    }
+                    rs[c] = 1.0 / std::sqrt(ss / static_cast<double>(k_h) + k_eps);
+                }
+                for (int d = 0; d < k_h; ++d) {
+                    double acc = 0.0;
+                    for (int c = 0; c < k_s; ++c) {
+                        const std::size_t col = sz(c, k_h) + sz(d);
+                        const double x = hc_h[sz(t, k_w) + col] * rs[c] * norm_h[col];
+                        const double g = sig_f64(gate_ref[sz(t, k_w) + col]);
+                        acc += x * g;
+                    }
+                    mixed_ref[sz(t, k_h) + sz(d)] = acc * 0.25;
+                }
+            }
+
+            const auto fused_u16 = d_mixed_fused.download();
+            const auto taps_u16 = d_taps.download();
+            for (int t = 0; t < m; ++t) {
+                for (int d = 0; d < k_h; ++d) {
+                    const std::size_t tap_off =
+                        (sz(t) * k_num_taps + k_tap_slot) * k_h + sz(d);
+                    SEPPIA_TEST_CHECK(taps_u16[tap_off] == fused_u16[sz(t, k_h) + sz(d)]);
+                }
+            }
+
+            char label[96];
+            std::snprintf(label, sizeof(label), "hc_up_pre_mix fmt=%d M=%d", static_cast<int>(fmt),
+                          m);
+            ok &= check_parity(label, bf16_download(d_mixed_fused), mixed_ref, 1e-2, 0.9999);
+        }
+    }
+    return ok;
+}
+
+bool test_hc_read_prefill(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_h = q4::k_hidden;
+    constexpr int k_s = q4::k_hc_count;
+    constexpr int k_w = k_h * k_s;
+    constexpr int k_top_k = 8;
+    constexpr float k_eps = 1e-6f;
+    const int m = 70;
+
+    const auto hc_init_h = randn_bf16(rng, sz(m, k_w), 0.7);
+    const auto blk_h = randn_bf16(rng, sz(m, k_h), 0.5);
+    const auto moe_down_h = randn_bf16(rng, sz(m * k_top_k, k_h), 0.3);
+    std::vector<float> moe_wts_h(sz(m, k_top_k));
+    for (float& w : moe_wts_h) w = static_cast<float>(rng.uniform(0.05, 0.25));
+    const auto shared_h = randn_bf16(rng, sz(m, k_h), 0.4);
+    const auto sh_gate_h = randn_bf16(rng, sz(m), 0.8);
+    std::vector<float> inj_in_h(sz(m, k_s));
+    for (float& v : inj_in_h) v = static_cast<float>(2.0 * sig_f64(rng.normal() * 0.5));
+    const auto cvec_h = randn(rng, sz(k_h), 0.05);
+    const auto norm_h = randn(rng, sz(k_w), 0.6);
+
+    DeviceArray<uint16_t> d_blk(to_bf16(blk_h));
+    DeviceArray<uint16_t> d_moe_down(to_bf16(moe_down_h));
+    DeviceArray<float> d_moe_wts(moe_wts_h);
+    DeviceArray<uint16_t> d_shared(to_bf16(shared_h));
+    DeviceArray<uint16_t> d_sh_gate(to_bf16(sh_gate_h));
+    DeviceArray<float> d_inj_in(inj_in_h);
+    DeviceArray<float> d_cvec(cvec_h);
+    DeviceArray<float> d_norm(norm_h);
+
+    // Case 1: write_moe_combine + cvec + FP8 quant + FP8/BF16/INT8 inject vs unfused moe::combine + hc_post_combine.
+    const std::vector<weights::DenseFormat> inj_fmts = {
+        weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8};
+    for (weights::DenseFormat inj_fmt : inj_fmts) {
+        const DenseMat wi = make_dense(rng, k_s, k_w, inj_fmt, 0.02);
+        const bool quant_fp8 = (inj_fmt != weights::DenseFormat::int8) && ctx.facts.has_fp8;
+        const auto qmode =
+            quant_fp8 ? q4k::HcPrefillQuant::fp8 : q4k::HcPrefillQuant::int8;
+
+        DeviceArray<uint16_t> d_hc_fused(to_bf16(hc_init_h));
+        DeviceArray<uint16_t> d_hc_ref(to_bf16(hc_init_h));
+        DeviceArray<uint16_t> d_moe_comb(sz(m, k_h));
+        DeviceArray<uint16_t> d_xn_ref(sz(m, k_w));
+        DeviceArray<float> d_rs(sz(m, k_s));
+        DeviceArray<uint8_t> d_xq(sz(m, k_w));
+        DeviceArray<float> d_xs(sz(m));
+        DeviceArray<float> d_next_inj(sz(m, k_s));
+
+        const kernels::moe::Shape mshape{.hidden = k_h, .inter = 512, .experts = 256, .top_k = k_top_k};
+        kernels::moe::combine(d_moe_down.get(), d_moe_wts.get(), m, d_moe_comb.get(),
+                              ctx.stream.get(), mshape);
+        q4k::hc_post_combine(
+            reinterpret_cast<__nv_bfloat16*>(d_hc_ref.get()), nullptr,
+            reinterpret_cast<const __nv_bfloat16*>(d_moe_comb.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_shared.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_sh_gate.get()), d_inj_in.get(), d_norm.get(),
+            reinterpret_cast<__nv_bfloat16*>(d_xn_ref.get()), m, k_h, k_s, k_eps, ctx.stream.get(),
+            nullptr, nullptr, d_cvec.get());
+
+        q4k::HcReadPrefillArgs ra{};
+        ra.hc_state = reinterpret_cast<__nv_bfloat16*>(d_hc_fused.get());
+        ra.tokens = m;
+        ra.hidden = k_h;
+        ra.hc_count = k_s;
+        ra.eps = k_eps;
+        ra.moe_down_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_moe_down.get());
+        ra.moe_wts = d_moe_wts.get();
+        ra.moe_top_k = k_top_k;
+        ra.shared_out = reinterpret_cast<const __nv_bfloat16*>(d_shared.get());
+        ra.shared_gate_logit = reinterpret_cast<const __nv_bfloat16*>(d_sh_gate.get());
+        ra.inject_in = d_inj_in.get();
+        ra.cvec_dir = d_cvec.get();
+        ra.next_norm_w = d_norm.get();
+        ra.next_inject = wi.desc();
+        ra.rs_out = d_rs.get();
+        ra.xq_out = d_xq.get();
+        ra.xs_out = d_xs.get();
+        ra.next_inject_out = d_next_inj.get();
+        ra.quant_mode = qmode;
+        q4k::hc_read_prefill(ra, ctx.stream.get());
+        ctx.sync();
+
+        const auto hc_fused_f = bf16_download(d_hc_fused);
+        const auto hc_ref_f = bf16_download(d_hc_ref);
+        std::vector<double> hc_ref_d(hc_ref_f.begin(), hc_ref_f.end());
+        char label[96];
+        std::snprintf(label, sizeof(label), "hc_read_moe_combine state inj_fmt=%d",
+                      static_cast<int>(inj_fmt));
+        ok &= check_parity(label, hc_fused_f, hc_ref_d, 1e-2, 0.9999);
+
+        // Check rs, next_inject, and dequantized xq against reference.
+        std::vector<double> rs_ref(sz(m, k_s));
+        std::vector<float> xn_f32(sz(m, k_w));
+        for (int t = 0; t < m; ++t) {
+            for (int c = 0; c < k_s; ++c) {
+                double ss = 0.0;
+                for (int d = 0; d < k_h; ++d) {
+                    const double v = hc_ref_d[sz(t, k_w) + sz(c, k_h) + sz(d)];
+                    ss += v * v;
+                }
+                const double rs = 1.0 / std::sqrt(ss / static_cast<double>(k_h) + k_eps);
+                rs_ref[sz(t, k_s) + sz(c)] = rs;
+                for (int d = 0; d < k_h; ++d) {
+                    const std::size_t col = sz(c, k_h) + sz(d);
+                    xn_f32[sz(t, k_w) + col] =
+                        static_cast<float>(hc_ref_d[sz(t, k_w) + col] * rs * norm_h[col]);
+                }
+            }
+        }
+        std::snprintf(label, sizeof(label), "hc_read_moe_combine rs inj_fmt=%d",
+                      static_cast<int>(inj_fmt));
+        ok &= check_parity(label, d_rs.download(), rs_ref, 1e-5, 0.999999);
+
+        const auto wi_raw = dense_ref(wi, xn_f32, m);
+        std::vector<double> inj_ref(sz(m, k_s));
+        for (std::size_t i = 0; i < inj_ref.size(); ++i) {
+            inj_ref[i] = 2.0 * sig_f64(wi_raw[i] * 0.25);
+        }
+        std::snprintf(label, sizeof(label), "hc_read_moe_combine next_inj inj_fmt=%d",
+                      static_cast<int>(inj_fmt));
+        ok &= check_parity(label, d_next_inj.download(), inj_ref, 1e-2, 0.9999);
+
+        const auto xq_h = d_xq.download();
+        const auto xs_h = d_xs.download();
+        std::vector<float> xq_deq(sz(m, k_w));
+        std::vector<double> xq_ref_d(sz(m, k_w));
+        std::vector<double> xs_ref_d(sz(m));
+        for (int t = 0; t < m; ++t) {
+            double amax = 0.0;
+            for (int d = 0; d < k_w; ++d) {
+                amax = std::max(amax, std::abs(static_cast<double>(xn_f32[sz(t, k_w) + sz(d)])));
+            }
+            const double ref_sc = amax > 0.0 ? (amax / (quant_fp8 ? 448.0 : 127.0)) : 0.0;
+            const double ref_inv = ref_sc > 0.0 ? (1.0 / ref_sc) : 0.0;
+            xs_ref_d[sz(t)] = ref_sc;
+            for (int d = 0; d < k_w; ++d) {
+                const uint8_t code = xq_h[sz(t, k_w) + sz(d)];
+                const float val = quant_fp8 ? fp8_e4m3_to_f32(code)
+                                            : static_cast<float>(static_cast<int8_t>(code));
+                xq_deq[sz(t, k_w) + sz(d)] = val * xs_h[sz(t)];
+                const float scaled = static_cast<float>(xn_f32[sz(t, k_w) + sz(d)] * ref_inv);
+                if (quant_fp8) {
+                    xq_ref_d[sz(t, k_w) + sz(d)] =
+                        static_cast<double>(fp8_e4m3_to_f32(f32_to_e4m3(scaled))) * ref_sc;
+                } else {
+                    const int q = std::clamp(static_cast<int>(std::nearbyint(scaled)), -127, 127);
+                    xq_ref_d[sz(t, k_w) + sz(d)] = static_cast<double>(q) * ref_sc;
+                }
+            }
+        }
+        std::snprintf(label, sizeof(label), "hc_read_moe_combine xs fp8=%d", quant_fp8 ? 1 : 0);
+        ok &= check_parity(label, xs_h, xs_ref_d, 1e-5, 0.999999);
+        std::snprintf(label, sizeof(label), "hc_read_moe_combine xq_deq fp8=%d",
+                      quant_fp8 ? 1 : 0);
+        ok &= check_parity(label, xq_deq, xq_ref_d, 1e-2, 0.9999);
+    }
+
+    // Case 2: write_block (attn half) + next_norm_w == nullptr write-only mode.
+    {
+        DeviceArray<uint16_t> d_hc_fused(to_bf16(hc_init_h));
+        DeviceArray<uint16_t> d_hc_ref(to_bf16(hc_init_h));
+        q4k::hc_post_combine(reinterpret_cast<__nv_bfloat16*>(d_hc_ref.get()), nullptr,
+                             reinterpret_cast<const __nv_bfloat16*>(d_blk.get()), nullptr, nullptr,
+                             d_inj_in.get(), nullptr, nullptr, m, k_h, k_s, k_eps,
+                             ctx.stream.get());
+        q4k::HcReadPrefillArgs ra{};
+        ra.hc_state = reinterpret_cast<__nv_bfloat16*>(d_hc_fused.get());
+        ra.tokens = m;
+        ra.hidden = k_h;
+        ra.hc_count = k_s;
+        ra.eps = k_eps;
+        ra.block_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_blk.get());
+        ra.inject_in = d_inj_in.get();
+        ra.quant_mode = q4k::HcPrefillQuant::none;
+        q4k::hc_read_prefill(ra, ctx.stream.get());
+        ctx.sync();
+        const auto ref_f = bf16_download(d_hc_ref);
+        std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+        ok &= check_parity("hc_read_write_block_only", bf16_download(d_hc_fused), ref_d, 1e-4,
+                           0.999999);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -718,6 +1047,8 @@ int main(int argc, char** argv) {
         ok &= test_sigmoid_gate_gated_mix_and_residual(ctx, rng, ws_buf);
         ok &= test_qwen4_hc_cluster_and_adapters(ctx, rng, ws_buf);
         ok &= test_hc_cluster_nan_smem_poison_stress(ctx, rng, ws_buf);
+        ok &= test_hc_up_pre_mix_prefill(ctx, rng);
+        ok &= test_hc_read_prefill(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

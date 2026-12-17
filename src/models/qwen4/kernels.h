@@ -310,4 +310,56 @@ void hc_write_fp8(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense&
                   const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
                   const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream);
 
+enum class HcPrefillQuant : uint8_t {
+    none = 0,
+    fp8 = 1,
+    int8 = 2,
+};
+
+struct HcReadPrefillArgs {
+    __nv_bfloat16* hc_state = nullptr;
+    const __nv_bfloat16* hc_state_ro = nullptr;
+    int tokens = 0;
+    int hidden = 0;
+    int hc_count = 0;
+    float eps = 1e-6f;
+    const __nv_bfloat16* block_bf16 = nullptr;
+    const __nv_bfloat16* moe_down_bf16 = nullptr;
+    const float* moe_wts = nullptr;
+    int moe_top_k = 0;
+    const __nv_bfloat16* shared_out = nullptr;
+    const __nv_bfloat16* shared_gate_logit = nullptr;
+    const float* inject_in = nullptr;
+    const float* cvec_dir = nullptr;
+    const float* next_norm_w = nullptr;
+    weights::Dense next_inject{};
+    float* rs_out = nullptr;
+    __nv_bfloat16* xn_bf16_out = nullptr;
+    void* xq_out = nullptr;
+    float* xs_out = nullptr;
+    float* next_inject_out = nullptr;
+    HcPrefillQuant quant_mode = HcPrefillQuant::none;
+};
+static_assert(std::is_trivially_copyable_v<HcReadPrefillArgs>);
+static_assert(!std::is_polymorphic_v<HcReadPrefillArgs>);
+
+bool supports_hc_read_prefill(int hidden, int hc_count) noexcept;
+
+bool supports_hc_read_inject(const weights::Dense& w, int hc_count, int hidden) noexcept;
+
+void hc_read_prefill(const HcReadPrefillArgs& args, cudaStream_t stream);
+
+void hc_silu_div_quant(const __nv_bfloat16* raw_lo, int src_stride, void* lq_out, float* ls_out,
+                       float* inject_out, int tokens, int lo_dim, int hc_count, bool merged_inject,
+                       bool is_fp8, cudaStream_t stream);
+
+bool supports_hc_up_pre_mix_prefill(const weights::Dense& w_up, int hidden, int hc_count,
+                                    int hc_lowrank, const gpu::Facts& facts) noexcept;
+
+void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::Dense& w_up,
+                           const __nv_bfloat16* hc_state, const float* rs, const float* norm_w,
+                           __nv_bfloat16* mixed_out, int tokens, int hidden, int hc_count,
+                           int hc_lowrank, cudaStream_t stream, uint16_t* taps = nullptr,
+                           int num_taps = 0, int tap_slot = -1);
+
 }  // namespace seppia::models::qwen4::kernels_q4
