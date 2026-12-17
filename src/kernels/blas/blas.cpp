@@ -74,8 +74,6 @@ struct Gemm {
     bool trans_w = true;
     gpu::PrefillGemmPath gemm_path = gpu::PrefillGemmPath::heuristic;
     int sms = 0;
-    const float* w_scales = nullptr;
-    const float* x_scales = nullptr;
 };
 
 struct Int8Pin {
@@ -176,7 +174,6 @@ struct AlgoKey {
     bool fast_accum = false;
     bool want_pinned = false;
     bool trans_w = true;
-    bool has_outer_vec_scales = false;
 
     bool operator==(const AlgoKey&) const = default;
 };
@@ -194,8 +191,7 @@ struct AlgoKeyHash {
         mix(static_cast<uint64_t>(a.ldy));
         mix((static_cast<uint64_t>(a.ab_type) << 16) | (static_cast<uint64_t>(a.cd_type) << 8) |
             static_cast<uint64_t>(a.compute));
-        mix((static_cast<uint64_t>(a.has_outer_vec_scales) << 3) |
-            (static_cast<uint64_t>(a.fast_accum) << 2) |
+        mix((static_cast<uint64_t>(a.fast_accum) << 2) |
             (static_cast<uint64_t>(a.want_pinned) << 1) | static_cast<uint64_t>(a.trans_w));
         mix(static_cast<uint64_t>(a.workspace_bytes));
         return h;
@@ -244,7 +240,7 @@ bool qualifies_for_pinned(const Gemm& g) noexcept {
     return g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > static_cast<int64_t>(g.sms / 2);
 }
 
-bool build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy) {
+void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy) {
     const cudaDataType scale_type = g.compute == CUBLAS_COMPUTE_32I ? CUDA_R_32I : CUDA_R_32F;
     check(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -255,31 +251,12 @@ bool build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy)
         const int8_t fa = g.fast_accum ? 1 : 0;
         check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)),
               "FAST_ACCUM");
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        if (g.w_scales != nullptr) {
-            const int32_t scale_mode =
-                static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F);
-            const void* a_scale = g.w_scales;
-            const void* b_scale = g.x_scales;
-            if (cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode,
-                                               sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode,
-                                               sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale,
-                                               sizeof(a_scale)) != CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale,
-                                               sizeof(b_scale)) != CUBLAS_STATUS_SUCCESS) {
-                return false;
-            }
-        }
-#endif
     }
     const int w_rows = g.trans_w ? g.k : g.n;
     const int w_cols = g.trans_w ? g.n : g.k;
     check(cublasLtMatrixLayoutCreate(&d.w, g.ab_type, w_rows, w_cols, ldw), "MatrixLayoutW");
     check(cublasLtMatrixLayoutCreate(&d.x, g.ab_type, g.k, g.m, ldx), "MatrixLayoutX");
     check(cublasLtMatrixLayoutCreate(&d.y, g.cd_type, g.n, g.m, ldy), "MatrixLayoutY");
-    return true;
 }
 
 bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int found,
@@ -383,21 +360,6 @@ bool run_gemm(const Gemm& g, Stream stream) {
     SEPPIA_CHECK(g.m >= 0 && g.n >= 0 && g.k >= 0, "blas::run_gemm: negative dims");
     SEPPIA_CHECK(g.w != nullptr && g.x != nullptr && g.y != nullptr,
                  "blas::run_gemm: null matrix pointer");
-    SEPPIA_CHECK((g.w_scales == nullptr) == (g.x_scales == nullptr),
-                 "blas::run_gemm: w_scales and x_scales must both be set or both null");
-
-    const bool has_outer_vec_scales = (g.w_scales != nullptr);
-    if (has_outer_vec_scales) {
-#if !defined(CUDART_VERSION) || CUDART_VERSION < 12080
-        return false;
-#else
-        if (g.ab_type != CUDA_R_8F_E4M3 ||
-            (reinterpret_cast<std::uintptr_t>(g.w_scales) & 15u) != 0u ||
-            (reinterpret_cast<std::uintptr_t>(g.x_scales) & 15u) != 0u) {
-            return false;
-        }
-#endif
-    }
 
     const int64_t ldw = g.ldw > 0 ? g.ldw : (g.trans_w ? g.k : g.n);
     const int64_t ldx = g.ldx > 0 ? g.ldx : g.k;
@@ -406,12 +368,9 @@ bool run_gemm(const Gemm& g, Stream stream) {
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     const int cc = device_cc(device);
-    if (has_outer_vec_scales && cc < 100) return false;
-
     const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-    const bool want_pinned =
-        !has_outer_vec_scales && (cc < 120) && (qualifies_for_pinned(g) || sm86_pin.valid);
+    const bool want_pinned = (cc < 120) && (qualifies_for_pinned(g) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,
@@ -425,50 +384,28 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       ws_bytes,
                       g.fast_accum,
                       want_pinned,
-                      g.trans_w,
-                      has_outer_vec_scales};
+                      g.trans_w};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
     auto it = algo_cache.find(key);
     if (it == algo_cache.end()) {
         Descs built;
-        CachedAlgo entry{};
-        if (build_descs(g, built, ldw, ldx, ldy)) {
-            entry = select_algo(device, g, built, ws_bytes, want_pinned, sm86_pin);
-            if (entry.found) {
-                if (built.pref != nullptr) {
-                    cublasLtMatmulPreferenceDestroy(built.pref);
-                    built.pref = nullptr;
-                }
-                entry.descs = std::move(built);
+        build_descs(g, built, ldw, ldx, ldy);
+        CachedAlgo entry = select_algo(device, g, built, ws_bytes, want_pinned, sm86_pin);
+        if (entry.found) {
+            if (built.pref != nullptr) {
+                cublasLtMatmulPreferenceDestroy(built.pref);
+                built.pref = nullptr;
             }
+            entry.descs = std::move(built);
         }
         if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
         it = algo_cache.emplace(key, std::move(entry)).first;
     }
 
-    CachedAlgo& entry = it->second;
-    if (!entry.found) {
-        if (has_outer_vec_scales) {
-            perf::state().note("fp8_outer_vec_fallback",
-                               "cuBLASLt OUTER_VEC_32F heuristic unavailable; using separate scale");
-        }
-        return false;
-    }
+    const CachedAlgo& entry = it->second;
+    if (!entry.found) return false;
     if (want_pinned && entry.used_pinned) perf::state().prefill_gemm_pin.hit(true);
-
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    if (has_outer_vec_scales) {
-        const void* a_scale = g.w_scales;
-        const void* b_scale = g.x_scales;
-        check(cublasLtMatmulDescSetAttribute(entry.descs.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                                             &a_scale, sizeof(a_scale)),
-              "A_SCALE_POINTER");
-        check(cublasLtMatmulDescSetAttribute(entry.descs.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                                             &b_scale, sizeof(b_scale)),
-              "B_SCALE_POINTER");
-    }
-#endif
 
     const float alpha_f = 1.0f;
     const float beta_f = 0.0f;
@@ -558,8 +495,7 @@ void bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy,
 
 bool fp8_gemm(const void* x_fp8, int ldx, const void* w_fp8, int ldw, void* y, int ldy, bool y_f32,
               int m, int n, int k, bool fast_accum, void* workspace, std::size_t workspace_bytes,
-              Stream stream, gpu::PrefillGemmPath path, int sms, const float* w_scales,
-              const float* x_scales) {
+              Stream stream, gpu::PrefillGemmPath path, int sms) {
     return run_gemm(Gemm{.w = w_fp8,
                          .x = x_fp8,
                          .y = y,
@@ -576,9 +512,7 @@ bool fp8_gemm(const void* x_fp8, int ldx, const void* w_fp8, int ldw, void* y, i
                          .workspace_bytes = workspace_bytes,
                          .fast_accum = fast_accum,
                          .gemm_path = path,
-                         .sms = sms,
-                         .w_scales = w_scales,
-                         .x_scales = x_scales},
+                         .sms = sms},
                     stream);
 }
 

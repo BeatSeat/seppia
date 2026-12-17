@@ -1049,13 +1049,6 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             zero_pad_tail(w_fp8.data, w.rows, n_pad, w.cols, c.stream);
             if (!is_native_fp8) zero_pad_tail(w_scales.data, w.rows, n_pad, 1, c.stream);
         }
-        if (!need_y_pad &&
-            kernels::blas::fp8_gemm(x_q_ptr, w.cols, w_q_ptr, w.cols, y_pad.data, n_pad, false,
-                                    m_pad, n_pad, w.cols, false, blas_ws.data, blas_ws.bytes,
-                                    c.stream, cfg_.profile.precision.paths.prefill_gemm,
-                                    cfg_.facts.sms, w_s_ptr, x_s_ptr)) {
-            return;
-        }
         if (kernels::blas::fp8_gemm(x_q_ptr, w.cols, w_q_ptr, w.cols, y_pad.data, n_pad, false,
                                     m_pad, n_pad, w.cols, false, blas_ws.data, blas_ws.bytes,
                                     c.stream, cfg_.profile.precision.paths.prefill_gemm,

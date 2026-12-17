@@ -720,88 +720,6 @@ bool check_parity(const char* what, const std::vector<float>& got, const std::ve
     return ok;
 }
 
-bool test_blas_fp8_outer_vec_scale(const GpuContext& ctx, Rng& rng) {
-    if (!ctx.facts.has_fp8) {
-        std::printf("SKIP blas_fp8_outer_vec_scale (no FP8 on cc %d)\n", ctx.facts.cc());
-        return true;
-    }
-    bool ok = true;
-    DeviceArray<uint8_t> blas_ws(kernels::blas::k_default_workspace_bytes);
-    const std::vector<std::tuple<int, int, int>> shapes = {
-        {64, 256, 2048},
-        {128, 2048, 2048},
-    };
-    for (const auto& [m, n, k] : shapes) {
-        const DenseMat w0 = make_dense(rng, n, k, weights::DenseFormat::fp8, 0.03);
-        const DenseMat w1 = make_dense(rng, n, k, weights::DenseFormat::fp8, 0.03);
-        const auto x0_h = randn_bf16(rng, sz(m, k), 0.5);
-        const auto x1_h = randn_bf16(rng, sz(m, k), 0.5);
-        DeviceArray<uint16_t> dx0(to_bf16(x0_h));
-        DeviceArray<uint16_t> dx1(to_bf16(x1_h));
-        DeviceArray<uint8_t> dx0_q(sz(m, k));
-        DeviceArray<uint8_t> dx1_q(sz(m, k));
-        DeviceArray<float> dx0_s(sz(m));
-        DeviceArray<float> dx1_s(sz(m));
-        DeviceArray<uint16_t> dy_fused0(sz(m, n));
-        DeviceArray<uint16_t> dy_fused1(sz(m, n));
-        DeviceArray<uint16_t> dy_ref0(sz(m, n));
-        DeviceArray<uint16_t> dy_ref1(sz(m, n));
-
-        dense::quantize_act_fp8(dx0.get(), m, k, dx0_q.get(), dx0_s.get(), ctx.stream.get());
-        dense::quantize_act_fp8(dx1.get(), m, k, dx1_q.get(), dx1_s.get(), ctx.stream.get());
-
-        const auto wd0 = w0.desc();
-        const auto wd1 = w1.desc();
-        const auto* ws0 = static_cast<const float*>(wd0.scales);
-        const auto* ws1 = static_cast<const float*>(wd1.scales);
-
-        const bool fused0 = kernels::blas::fp8_gemm(
-            dx0_q.get(), k, wd0.data, k, dy_fused0.get(), n, false, m, n, k, false, blas_ws.get(),
-            blas_ws.bytes(), ctx.stream.get(), ctx.paths.prefill_gemm, ctx.facts.sms, ws0,
-            dx0_s.get());
-        const bool fused1 = kernels::blas::fp8_gemm(
-            dx1_q.get(), k, wd1.data, k, dy_fused1.get(), n, false, m, n, k, false, blas_ws.get(),
-            blas_ws.bytes(), ctx.stream.get(), ctx.paths.prefill_gemm, ctx.facts.sms, ws1,
-            dx1_s.get());
-
-        const bool ref0 = kernels::blas::fp8_gemm(
-            dx0_q.get(), k, wd0.data, k, dy_ref0.get(), n, false, m, n, k, false, blas_ws.get(),
-            blas_ws.bytes(), ctx.stream.get(), ctx.paths.prefill_gemm, ctx.facts.sms);
-        SEPPIA_TEST_CHECK(ref0);
-        dense::scale_bf16_rows_cols(dy_ref0.get(), n, dx0_s.get(), ws0, m, n, ctx.stream.get());
-
-        const bool ref1 = kernels::blas::fp8_gemm(
-            dx1_q.get(), k, wd1.data, k, dy_ref1.get(), n, false, m, n, k, false, blas_ws.get(),
-            blas_ws.bytes(), ctx.stream.get(), ctx.paths.prefill_gemm, ctx.facts.sms);
-        SEPPIA_TEST_CHECK(ref1);
-        dense::scale_bf16_rows_cols(dy_ref1.get(), n, dx1_s.get(), ws1, m, n, ctx.stream.get());
-        ctx.sync();
-
-        if (ctx.facts.cc() >= 100) {
-            SEPPIA_TEST_CHECK(fused0 && fused1);
-            const auto r0_f = bf16_download(dy_ref0);
-            const auto r1_f = bf16_download(dy_ref1);
-            std::vector<double> r0(r0_f.begin(), r0_f.end());
-            std::vector<double> r1(r1_f.begin(), r1_f.end());
-            char label[96];
-            std::snprintf(label, sizeof(label), "blas_fp8_outer_vec w0 [%d,%d,%d]", m, n, k);
-            ok &= check_parity(label, bf16_download(dy_fused0), r0, 1e-2, 0.9999);
-            std::snprintf(label, sizeof(label), "blas_fp8_outer_vec w1 [%d,%d,%d]", m, n, k);
-            ok &= check_parity(label, bf16_download(dy_fused1), r1, 1e-2, 0.9999);
-        } else {
-            SEPPIA_TEST_CHECK(!fused0 && !fused1);
-            const auto ref0_f64 = dense_ref(w0, x0_h, m);
-            const auto ref1_f64 = dense_ref(w1, x1_h, m);
-            char label[96];
-            std::snprintf(label, sizeof(label), "blas_fp8_fallback w0 [%d,%d,%d]", m, n, k);
-            ok &= check_rel_l2(label, bf16_download(dy_ref0), ref0_f64, 5e-2);
-            std::snprintf(label, sizeof(label), "blas_fp8_fallback w1 [%d,%d,%d]", m, n, k);
-            ok &= check_rel_l2(label, bf16_download(dy_ref1), ref1_f64, 5e-2);
-        }
-    }
-    return ok;
-}
-
 bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
     constexpr int k_h = q4::k_hidden;
@@ -1129,7 +1047,6 @@ int main(int argc, char** argv) {
         ok &= test_sigmoid_gate_gated_mix_and_residual(ctx, rng, ws_buf);
         ok &= test_qwen4_hc_cluster_and_adapters(ctx, rng, ws_buf);
         ok &= test_hc_cluster_nan_smem_poison_stress(ctx, rng, ws_buf);
-        ok &= test_blas_fp8_outer_vec_scale(ctx, rng);
         ok &= test_hc_up_pre_mix_prefill(ctx, rng);
         ok &= test_hc_read_prefill(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
