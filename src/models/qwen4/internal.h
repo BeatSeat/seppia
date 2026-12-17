@@ -228,6 +228,21 @@ struct BatchStepSlots {
     const kernels::TreeSpec* slot_trees_dev = nullptr;
 };
 
+struct HcPrefillCache {
+    float* rs = nullptr;
+    void* xq = nullptr;
+    float* xs = nullptr;
+    float* inj[2] = {nullptr, nullptr};
+    __nv_bfloat16* xn_bf16 = nullptr;
+    int inj_slot = 0;
+    int m_pad = 0;
+    bool valid = false;
+    bool has_inj = false;
+    kernels_q4::HcPrefillQuant quant_mode = kernels_q4::HcPrefillQuant::none;
+};
+static_assert(std::is_trivially_copyable_v<HcPrefillCache>);
+static_assert(!std::is_polymorphic_v<HcPrefillCache>);
+
 inline int eff_hc_count(const ModelConfig& m) noexcept {
     return m.hc_count > 0 ? m.hc_count : k_hc_count;
 }
@@ -911,12 +926,18 @@ class Qwen4Runtime final : public ModelRuntime {
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
 
+    bool wants_fused_prefill_hc(int tokens, bool& needs_xq, bool& needs_xn_bf16) const noexcept;
+    HcPrefillCache alloc_hc_prefill_cache(nn::Ctx& c, int tokens, bool needs_xq,
+                                          bool needs_xn_bf16) const;
+    const HcWeights* next_layer_hc(int layer_idx, int end_layer) const noexcept;
+
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready) const;
+                                         bool& x_q8_ready,
+                                         HcPrefillCache* hc_cache = nullptr) const;
 
     struct DeferredStash {
         bool use_banks = false;
@@ -948,8 +969,9 @@ class Qwen4Runtime final : public ModelRuntime {
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             const float* cvec_dir = nullptr,
-                             bool mask_inactive_rows = false) const;
+                             const float* cvec_dir = nullptr, bool mask_inactive_rows = false,
+                             HcPrefillCache* hc_cache = nullptr,
+                             const HcWeights* next_hc = nullptr) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
@@ -958,7 +980,9 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
                    const int32_t* block_table = nullptr,
                    std::span<const PrefillSlotSlice> prefill_slices = {},
-                   const BatchStepSlots* batch_slots = nullptr) const;
+                   const BatchStepSlots* batch_slots = nullptr,
+                   HcPrefillCache* hc_cache = nullptr,
+                   const HcWeights* next_hc = nullptr) const;
 
     void forward_step(nn::Ctx& c, const StepGraphKey& key,
                       const BatchRequest* batch_req = nullptr) const;
