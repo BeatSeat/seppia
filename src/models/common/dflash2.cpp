@@ -1072,49 +1072,12 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return std::nullopt;
     }
 
-    int lookup_tree_wide(std::span<int32_t> out_tokens,
-                         draft::SuffixWideMatch* out_match = nullptr) const noexcept {
-        const int wide_cap = static_cast<int>(
-            std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
-        const int hint_cap = seppia::kernels::k_max_tree_nodes - 1;
-        const int probe_cap =
-            (wide_cap >= 15)
-                ? std::min(wide_cap, draft::k_suffix_wide_max_tokens)
-                : (out_match != nullptr
-                       ? std::min(static_cast<int>(out_tokens.size()), hint_cap)
-                       : 0);
-        if (probe_cap <= 0) return 0;
-        const draft::SuffixWideMatch m =
-            solo_suffix().lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
-        if (out_match != nullptr) *out_match = m;
-        if (wide_cap < 15) return 0;
-        const bool trigger =
-            (m.count >= 8) &&
-            (m.from_corpus ? (m.match_len >= 12)
-                           : (m.match_len >= 12 || (tree_wide_win_ >= 16 && m.match_len >= 6)));
-        if (!trigger) return 0;
-        int eff_win = tree_wide_win_;
-        if (!m.from_corpus && m.match_len >= 12 && m.count >= 16) {
-            eff_win = std::max(eff_win, std::min(32, wide_cap + 1));
-        }
-        int k = 0;
-        if (eff_win >= 128 && m.count >= 64 && wide_cap >= 127) k = 127;
-        else if (eff_win >= 64 && m.count >= 32 && wide_cap >= 63) k = 63;
-        else if (eff_win >= 32 && m.count >= 16 && wide_cap >= 31) k = 31;
-        else if (eff_win >= 16 && m.count >= 8 && wide_cap >= 15) k = 15;
-        else if (m.match_len >= 12 && m.count >= 8 && wide_cap >= 15) k = 15;
-        else return 0;
-        const int32_t pad_tok = out_tokens[static_cast<std::size_t>(m.count - 1)];
-        for (int i = m.count; i < k; ++i) {
-            out_tokens[static_cast<std::size_t>(i)] = pad_tok;
-        }
-        return k;
-    }
-
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
-            return lookup_tree_wide(out_tokens);
+            return plan_tree_suffix(solo_suffix(), tree_wide_win_, wide_max_tokens_, out_tokens,
+                                    placeholder_id_, inner_.config().vocab_size)
+                .wide_tokens;
         }
         return SuffixHybridMixin::wide_draft_tokens(out_tokens, temperature);
     }
@@ -1157,23 +1120,21 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         solo_suffix().append(token_pos, anchor_arr);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
-            draft::SuffixWideMatch m{};
-            const int wide_k = lookup_tree_wide(wide_probe, &m);
-            if (wide_k >= 15) {
+            const TreeSuffixPlan plan =
+                plan_tree_suffix(solo_suffix(), tree_wide_win_, wide_max_tokens_, wide_probe,
+                                 placeholder_id_, inner_.config().vocab_size);
+            if (plan.wide_tokens >= 15) {
                 return inner_.override_proposal(
                     std::span<const int32_t>(
                         wide_probe.data(),
-                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                        static_cast<std::size_t>(std::min(plan.wide_tokens, inner_.max_tokens()))),
                     stream);
             }
             tree_wide_win_ = 8;
-            if (m.count > 0 && m.match_len >= 6) {
-                inner_.set_suffix_hint(
-                    m.match_len,
-                    std::span<const int32_t>(wide_probe.data(), static_cast<std::size_t>(m.count)));
-            } else {
-                inner_.set_suffix_hint(0, {});
-            }
+            inner_.set_suffix_hint(
+                plan.hint.match_len,
+                std::span<const int32_t>(plan.hint.tokens,
+                                         static_cast<std::size_t>(plan.hint.count)));
             return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
         }
         std::array<int32_t, 16> wide_probe{};
@@ -1203,9 +1164,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         solo_suffix().append(first_verified_pos, verified_tokens);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
-            draft::SuffixWideMatch m{};
-            const int wide_k = lookup_tree_wide(wide_probe, &m);
-            if (wide_k >= 15) {
+            const TreeSuffixPlan plan =
+                plan_tree_suffix(solo_suffix(), tree_wide_win_, wide_max_tokens_, wide_probe,
+                                 placeholder_id_, inner_.config().vocab_size);
+            if (plan.wide_tokens >= 15) {
                 const int commit_rows = static_cast<int>(verified_tokens.size());
                 const int commit_start = first_verified_pos - 1;
                 if (verified_taps_bf16_dev != nullptr) {
@@ -1215,17 +1177,14 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                 return inner_.override_proposal(
                     std::span<const int32_t>(
                         wide_probe.data(),
-                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                        static_cast<std::size_t>(std::min(plan.wide_tokens, inner_.max_tokens()))),
                     stream);
             }
             tree_wide_win_ = 8;
-            if (m.count > 0 && m.match_len >= 6) {
-                inner_.set_suffix_hint(
-                    m.match_len,
-                    std::span<const int32_t>(wide_probe.data(), static_cast<std::size_t>(m.count)));
-            } else {
-                inner_.set_suffix_hint(0, {});
-            }
+            inner_.set_suffix_hint(
+                plan.hint.match_len,
+                std::span<const int32_t>(plan.hint.tokens,
+                                         static_cast<std::size_t>(plan.hint.count)));
             return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                                   first_verified_pos, temperature, seed, stream);
         }
@@ -2523,6 +2482,7 @@ void DFlash2::rebuild_hot_mask() noexcept {
 void DFlash2::reset(Stream stream) {
     last_stream_ = stream;
     length_ = 0;
+    suffix_hint_ = {};
     preprojected_taps_dev_ = nullptr;
     preprojected_rows_ = 0;
     preprojected_row_index_count_ = 0;
@@ -2659,7 +2619,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint);
+                                        tree_max_width_, hint, 0, cfg_.vocab_size);
         }
         sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
@@ -2793,8 +2753,10 @@ void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) no
     suffix_hint_.match_len = match_len;
     suffix_hint_.count = n;
     for (int i = 0; i < n; ++i) {
-        suffix_hint_.tokens[i] = draft::sanitize_token_id(tokens[static_cast<std::size_t>(i)],
-                                                          cfg_.mask_token_id);
+        int32_t tok = draft::sanitize_token_id(tokens[static_cast<std::size_t>(i)],
+                                               cfg_.mask_token_id);
+        if (tok >= cfg_.vocab_size) tok = cfg_.mask_token_id;
+        suffix_hint_.tokens[i] = tok;
     }
 }
 
@@ -2830,6 +2792,7 @@ void DFlash2::save_checkpoint(Stream stream) {
 
 void DFlash2::restore_checkpoint(Stream stream) {
     last_stream_ = stream;
+    suffix_hint_ = {};
     preprojected_taps_dev_ = nullptr;
     preprojected_rows_ = 0;
     preprojected_row_index_count_ = 0;
