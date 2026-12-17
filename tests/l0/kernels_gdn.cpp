@@ -2872,12 +2872,14 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
 bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
     bool ok = true;
 
-    auto run_fused_case = [&](gdn::HeadMap hm, int tokens, int sms, bool strided_ba) {
+    auto run_fused_case = [&](gdn::HeadMap hm, int tokens, int sms, bool strided_ba,
+                              int extra_qkv_pad = 0) {
         gdn::Shape s{};
         s.head_map = hm;
         const int qkv_dim = s.qkv_dim();
         const int val_dim = s.value_dim();
-        const int row_stride = strided_ba ? (qkv_dim + val_dim + 2 * s.v_heads) : qkv_dim;
+        const int row_stride =
+            (strided_ba ? (qkv_dim + val_dim + 2 * s.v_heads) : qkv_dim) + extra_qkv_pad;
         const int ba_stride = strided_ba ? row_stride : (2 * s.v_heads);
 
         const std::vector<float> qkv_dense =
@@ -2972,6 +2974,22 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
         const std::vector<float> got_rs = d_rs.download();
         const std::vector<float> got_cs = d_cs.download();
 
+        auto check_ref = [&](const std::vector<double>& ref_out, const std::vector<double>& ref_rs,
+                             const std::vector<double>& ref_cs) {
+            const double out_cos = cosine(got_out, ref_out);
+            const double out_abs = max_abs(got_out, ref_out);
+            const double rs_cos = cosine(got_rs, ref_rs);
+            const double rs_abs = max_abs(got_rs, ref_rs);
+            const double cs_abs = max_abs(got_cs, ref_cs);
+            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
+                               rs_abs < 2e-2 && cs_abs < 1e-5);
+            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d pad=%d: out(cos=%.6f abs=%.4g) "
+                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
+                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
+                        tokens, sms, int(strided_ba), extra_qkv_pad, out_cos, out_abs, rs_cos,
+                        rs_abs, cs_abs);
+            ok &= pass;
+        };
         if (tokens <= 512) {
             const ConvRef cref = conv1d_silu_ref(qkv_dense, conv_w, &c0, tokens, qkv_dim, s.conv_k);
             std::vector<float> qkv_conv_f32(cref.out.size());
@@ -2980,18 +2998,7 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
             }
             const DeltaRef dref = delta_rule_ref(s, qkv_conv_f32, qkv_dim, 0, s.key_dim(),
                                                  2 * s.key_dim(), g_f32, beta_f32, &s0, tokens);
-            const double out_cos = cosine(got_out, dref.out);
-            const double out_abs = max_abs(got_out, dref.out);
-            const double rs_cos = cosine(got_rs, dref.state);
-            const double rs_abs = max_abs(got_rs, dref.state);
-            const double cs_abs = max_abs(got_cs, cref.state);
-            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
-                               rs_abs < 2e-2 && cs_abs < 1e-5);
-            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d: out(cos=%.6f abs=%.4g) "
-                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
-                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
-                        tokens, sms, int(strided_ba), out_cos, out_abs, rs_cos, rs_abs, cs_abs);
-            ok &= pass;
+            check_ref(dref.out, dref.state, cref.state);
         } else {
             DeviceArray<float> d_cs_ref(c0);
             DeviceArray<uint16_t> d_qkv_conv(static_cast<std::size_t>(tokens) * qkv_dim);
@@ -3007,25 +3014,13 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
                          qkv_dim, d_g_ref.get(), d_b_ref.get(), d_rs_ref.get(), d_rs_ref.get(),
                          d_out_ref.get(), tokens, ctx.stream.get());
             ctx.sync();
-            const std::vector<double> ref_out = to_f64(d_out_ref.download());
-            const std::vector<double> ref_rs = to_f64(d_rs_ref.download());
-            const std::vector<double> ref_cs = to_f64(d_cs_ref.download());
-            const double out_cos = cosine(got_out, ref_out);
-            const double out_abs = max_abs(got_out, ref_out);
-            const double rs_cos = cosine(got_rs, ref_rs);
-            const double rs_abs = max_abs(got_rs, ref_rs);
-            const double cs_abs = max_abs(got_cs, ref_cs);
-            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
-                               rs_abs < 2e-2 && cs_abs < 1e-5);
-            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d: out(cos=%.6f abs=%.4g) "
-                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
-                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
-                        tokens, sms, int(strided_ba), out_cos, out_abs, rs_cos, rs_abs, cs_abs);
-            ok &= pass;
+            check_ref(to_f64(d_out_ref.download()), to_f64(d_rs_ref.download()),
+                      to_f64(d_cs_ref.download()));
         }
     };
 
     run_fused_case(gdn::HeadMap::grouped, 16, 128, false);
+    run_fused_case(gdn::HeadMap::grouped, 73, 128, false, 4);
     run_fused_case(gdn::HeadMap::tiled, 64, 170, true);
     run_fused_case(gdn::HeadMap::grouped, 512, 170, true);
     run_fused_case(gdn::HeadMap::grouped, 4096, 128, true);
@@ -3126,7 +3121,7 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
         ok &= pass;
     }
 
-    for (int v_heads : {16, 32}) {
+    for (int v_heads : {8, 16, 32, 64}) {
         constexpr int k_tokens = 37;
         constexpr int k_padded = 48;
         constexpr int k_hd = 128;

@@ -118,6 +118,14 @@ bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) n
     return !facts.has_fp8 && w.cols >= 1024 && can_prefill_quant_dense(w, m);
 }
 
+bool uses_direct_dense_path(const weights::Dense& w, int tokens, const gpu::Facts& facts,
+                            const gpu::Paths& paths) noexcept {
+    return kernels::dense::supports_bf16_row1_dot(w) ||
+           kernels::dense::supports_block_gemm_120a(w, tokens, facts, paths) ||
+           kernels::dense::supports_mx_mma(w, tokens, facts, paths) ||
+           kernels::dense::supports_fp8_a16(w, tokens) || kernels::dense::supports_gemv(w, tokens);
+}
+
 bool is_par_dense_fmt(weights::DenseFormat f) noexcept {
     return f == weights::DenseFormat::fp8 || f == weights::DenseFormat::int8 ||
            f == weights::DenseFormat::bf16 || f == weights::DenseFormat::q5_k ||
@@ -1006,6 +1014,8 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             }
             return;
         }
+        SEPPIA_CHECK(prefill_act == nullptr || prefill_act->source_valid,
+                     "qwen4::run_linear_bf16: fp8_gemm fallback requires normalized bf16 input");
         perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
     } else if (use_prefill_w8a8(w, x.rows, cfg_.facts)) {
         auto sc = c.scope();
@@ -1877,13 +1887,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         is_prefill && hc_write == nullptr && !norm_done && shape.head_dim == 128 &&
         (shape.v_heads == 8 || shape.v_heads == 16 || shape.v_heads == 32 || shape.v_heads == 64) &&
         tokens > kernels::dense::k_max_decode_m &&
-        !kernels::dense::supports_bf16_row1_dot(lw.gdn.out) &&
-        !kernels::dense::supports_block_gemm_120a(lw.gdn.out, tokens, cfg_.facts,
-                                                  cfg_.profile.precision.paths) &&
-        !kernels::dense::supports_mx_mma(lw.gdn.out, tokens, cfg_.facts,
-                                         cfg_.profile.precision.paths) &&
-        !kernels::dense::supports_fp8_a16(lw.gdn.out, tokens) &&
-        !kernels::dense::supports_gemv(lw.gdn.out, tokens);
+        !uses_direct_dense_path(lw.gdn.out, tokens, cfg_.facts, cfg_.profile.precision.paths);
     const bool want_fp8_out =
         can_fused_out_quant && cfg_.facts.has_fp8 &&
         (can_prefill_native_fp8(lw.gdn.out, tokens) || can_prefill_quant_dense(lw.gdn.out, tokens));
@@ -1899,7 +1903,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                 m_pad, shape.v_heads, shape.head_dim, shape.rms_eps, out_fp8.data, out_sc.data,
                 c.stream);
         }
-        qx_out = {out_fp8.data, out_sc.data, 0, tokens, m_pad, val_dim, true, false, false, true};
+        qx_out = {out_fp8.data, out_sc.data, 0,     tokens, m_pad, val_dim,
+                  true,         false,       false, true,   false};
         norm_done = true;
     } else if (want_i8_out) {
         auto out_i8 = c.alloc<int8_t>(tokens, val_dim);
@@ -1909,7 +1914,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                 core_out.data, z_in, use_strided_z ? z_stride : val_dim, lw.gdn.norm_w, tokens,
                 shape.v_heads, shape.head_dim, shape.rms_eps, out_i8.data, out_sc.data, c.stream);
         }
-        qx_out = {out_i8.data, out_sc.data, 0, tokens, tokens, val_dim, false, false, false, true};
+        qx_out = {out_i8.data, out_sc.data, 0,     tokens, tokens, val_dim,
+                  false,       false,       false, true,   false};
         norm_done = true;
     }
 

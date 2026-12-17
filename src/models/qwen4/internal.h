@@ -840,6 +840,7 @@ class Qwen4Runtime final : public ModelRuntime {
         bool is_q8_small = false;
         bool has_sum = false;
         bool active = false;
+        bool source_valid = true;
         bool valid() const noexcept { return active; }
     };
 

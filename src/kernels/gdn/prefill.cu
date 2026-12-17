@@ -69,6 +69,11 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_cou
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
 }
 
+__device__ __forceinline__ void mbarrier_arrive_cp_async(uint64_t* bar) {
+    const uint32_t addr = smem_addr(bar);
+    asm volatile("cp.async.mbarrier.arrive.shared.b64 [%0];" :: "r"(addr) : "memory");
+}
+
 __device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
     const uint32_t addr = smem_addr(bar);
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(addr) : "memory");
@@ -501,21 +506,29 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
                 const uint32_t empty_phase = (static_cast<uint32_t>(c >> 2) - 1u) & 1u;
                 mbarrier_wait_parity(&smem.empty[st], empty_phase);
             }
+            constexpr int k_qk_u4 = static_cast<int>(sizeof(ChunkQk16) / sizeof(uint4));
+            constexpr int k_ctrl_u4 = static_cast<int>(sizeof(ChunkCtrl16) / sizeof(uint4));
+            static_assert(k_qk_u4 % 32 == 0);
             const auto* qk_src = reinterpret_cast<const uint4*>(&qk_buf[qk_head_base + c]);
             auto* qk_dst = reinterpret_cast<uint4*>(&smem.qk[st]);
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < k_qk_u4 / 32; ++i) {
                 cp_async_ca16(qk_dst + i * 32 + lane, qk_src + i * 32 + lane);
             }
 
             const auto* ctrl_src = reinterpret_cast<const uint4*>(&ctrl_buf[ctrl_head_base + c]);
             auto* ctrl_dst = reinterpret_cast<uint4*>(&smem.ctrl[st]);
+            constexpr int k_ctrl_full = k_ctrl_u4 / 32;
+            constexpr int k_ctrl_rem = k_ctrl_u4 % 32;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < k_ctrl_full; ++i) {
                 cp_async_ca16(ctrl_dst + i * 32 + lane, ctrl_src + i * 32 + lane);
             }
-            if (lane < 13) {
-                cp_async_ca16(ctrl_dst + 128 + lane, ctrl_src + 128 + lane);
+            if constexpr (k_ctrl_rem > 0) {
+                if (lane < k_ctrl_rem) {
+                    cp_async_ca16(ctrl_dst + k_ctrl_full * 32 + lane,
+                                  ctrl_src + k_ctrl_full * 32 + lane);
+                }
             }
 
             const int cs = c * k_chunk16;
@@ -541,8 +554,13 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
                 }
             }
 
-            if (!v_aligned16) __syncwarp();
-            mbarrier_arrive_cp_async_noinc(&smem.full[st]);
+            if (v_aligned16) {
+                mbarrier_arrive_cp_async_noinc(&smem.full[st]);
+            } else {
+                mbarrier_arrive_cp_async(&smem.full[st]);
+                __syncwarp();
+                mbarrier_arrive(&smem.full[st]);
+            }
         }
         return;
     }
@@ -1414,7 +1432,9 @@ void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t 
     const int qkv_dim = shape.qkv_dim();
     SEPPIA_CHECK(args.qkv && args.conv_w && args.a && args.b && args.a_log && args.dt_bias &&
                      args.out && args.qkv_stride >= qkv_dim && (args.qkv_stride & 3) == 0 &&
-                     args.ba_stride >= shape.v_heads,
+                     args.ba_stride >= shape.v_heads &&
+                     ((reinterpret_cast<std::uintptr_t>(args.conv_w) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(args.out) & 3u) == 0u),
                  "gdn::prefill_conv: invalid arguments");
     const std::size_t need = prefill_conv_workspace_bytes(shape, args.tokens);
     SEPPIA_CHECK(need > 0 && args.workspace != nullptr && args.workspace_bytes >= need &&
