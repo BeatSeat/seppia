@@ -100,21 +100,6 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t
 }
 #endif
 
-__device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
-    if (isfinite(amax) && amax > 0.0f) {
-        const float req = amax * (1.0f / 448.0f);
-        const uint32_t u = __float_as_uint(req);
-        int e = static_cast<int>((u >> 23) & 0xFFu) - 127;
-        if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(126, e));
-        ue8m0 = static_cast<uint8_t>(e + 127);
-        inv = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
-    } else {
-        ue8m0 = 0x7Fu;
-        inv = 0.0f;
-    }
-}
-
 __global__ void __launch_bounds__(256)
 quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int cols,
                            uint8_t* __restrict__ out_codes, uint8_t* __restrict__ out_scales) {
@@ -146,7 +131,7 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
 
     uint8_t ue8m0 = 0x7Fu;
     float inv = 0.0f;
-    amax_to_ue8m0(amax, ue8m0, inv);
+    fp8x::amax_to_ue8m0(amax, ue8m0, inv);
 
     const uint32_t p0 = fp8x::f32x4_to_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
     const uint32_t p1 = fp8x::f32x4_to_e4m3x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
@@ -781,6 +766,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) return false;
         if (m <= k_max_decode_m) return false;
+        if (w.format == DenseFormat::mxfp8 && m >= 64 && w.swizzled_scales != nullptr) return false;
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return false;
     } else {

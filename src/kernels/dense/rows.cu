@@ -656,6 +656,84 @@ void launch_quantize_act_8bit(const uint16_t* x, int slots, int slot_rows, int s
     }
 }
 
+__device__ __forceinline__ std::size_t mxfp8_sf_swizzle_idx(int r, int k_blk, int k_sf_tiles) {
+    const int r_tile = r >> 7;
+    const int r_in = r & 127;
+    const int k_tile = k_blk >> 2;
+    const int k_in = k_blk & 3;
+    const int sub_r = r_in & 31;
+    const int grp4 = r_in >> 5;
+    return (static_cast<std::size_t>(r_tile) * static_cast<std::size_t>(k_sf_tiles) +
+            static_cast<std::size_t>(k_tile)) *
+               512u +
+           static_cast<std::size_t>(sub_r * 16 + grp4 * 4 + k_in);
+}
+
+__global__ void __launch_bounds__(256)
+quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ x_bf16, int rows, int rows_pad, int cols,
+                           uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_scales_linear,
+                           uint8_t* __restrict__ out_scales_swz) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sub = tid & 3;
+    const int n_blks = cols >> 5;
+    const int k_sf_tiles = (n_blks + 3) >> 2;
+    const int n_blks_pad = k_sf_tiles << 2;
+    const int kb = static_cast<int>(blockIdx.y) * 64 + (tid >> 2);
+    const int r = static_cast<int>(blockIdx.x);
+    if (kb >= n_blks_pad) return;
+
+    if (r >= rows) {
+        if (r < rows_pad && kb < n_blks) {
+            const std::size_t base = static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) +
+                                     static_cast<std::size_t>(kb) * 32u +
+                                     static_cast<std::size_t>(sub) * 8u;
+            *reinterpret_cast<uint2*>(out_fp8 + base) = make_uint2(0u, 0u);
+        }
+        if (out_scales_swz != nullptr && sub == 0) {
+            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
+        }
+        return;
+    }
+    if (kb >= n_blks) {
+        if (out_scales_swz != nullptr && sub == 0) {
+            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
+        }
+        return;
+    }
+
+    const std::size_t base = static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) +
+                             static_cast<std::size_t>(kb) * 32u +
+                             static_cast<std::size_t>(sub) * 8u;
+    const uint4 raw = *reinterpret_cast<const uint4*>(x_bf16 + base);
+    float v[8];
+    unpack_bf16x8(raw, v);
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = isfinite(v[i]) ? v[i] : 0.0f;
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    uint8_t ue8m0 = 0x7Fu;
+    float inv = 0.0f;
+    fp8x::amax_to_ue8m0(amax, ue8m0, inv);
+
+    const uint32_t p0 = fp8x::f32x4_to_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    const uint32_t p1 = fp8x::f32x4_to_e4m3x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    *reinterpret_cast<uint2*>(out_fp8 + base) = make_uint2(p0, p1);
+    if (sub == 0) {
+        if (out_scales_linear != nullptr) {
+            out_scales_linear[static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks) +
+                              static_cast<std::size_t>(kb)] = ue8m0;
+        }
+        if (out_scales_swz != nullptr) {
+            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = ue8m0;
+        }
+    }
+}
+
 }  // namespace
 
 void rms_norm(const float* x, const float* norm_w, int rows, int cols, void* out_bf16,
@@ -809,6 +887,24 @@ void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, flo
     SEPPIA_CHECK(x_bf16 && out_fp8 && out_scales, "dense::quantize_act_fp8: null pointer");
     launch_quantize_act_8bit<true>(static_cast<const uint16_t*>(x_bf16), 1, rows, rows, cols,
                                    static_cast<uint4*>(out_fp8), out_scales, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, uint8_t* out_fp8,
+                         uint8_t* out_scales_linear, uint8_t* out_scales_swz, Stream stream) {
+    SEPPIA_CHECK(rows >= 0 && rows_pad >= rows && cols > 0 && (cols % 32 == 0),
+                 "dense::quantize_mxfp8_rows: invalid shape");
+    if (rows == 0 && rows_pad == 0) return;
+    SEPPIA_CHECK(x_bf16 && out_fp8 && (out_scales_linear != nullptr || out_scales_swz != nullptr),
+                 "dense::quantize_mxfp8_rows: null pointer");
+    const int n_blks = cols >> 5;
+    const int n_blks_pad = (out_scales_swz != nullptr) ? ((n_blks + 3) & ~3) : n_blks;
+    const int grid_rows = (out_scales_swz != nullptr) ? ((rows_pad + 127) & ~127) : rows_pad;
+    const dim3 grid(static_cast<unsigned>(grid_rows),
+                    static_cast<unsigned>((n_blks_pad + 63) / 64));
+    quantize_mxfp8_rows_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(x_bf16), rows, rows_pad, cols, out_fp8, out_scales_linear,
+        out_scales_swz);
     CUDA_CHECK(cudaGetLastError());
 }
 

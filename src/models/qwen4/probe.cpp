@@ -98,8 +98,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                                       in.vision_path, in.ple_path);
     const weights::DenseFormat dense_fmt = in.profile.precision.dense;
     if (!in.model_path.empty() &&
-        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::int8 ||
-         dense_fmt == weights::DenseFormat::int4)) {
+        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
+         dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
         const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
         const int idx_qh = cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_idx_q_heads;
         const int idx_kvh = cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;

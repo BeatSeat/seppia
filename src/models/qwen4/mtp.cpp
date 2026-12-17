@@ -101,6 +101,11 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
             row_bytes = static_cast<std::size_t>(w.cols);
             scale_row_bytes = sizeof(float);
             break;
+        case weights::DenseFormat::mxfp8:
+            if (w.scales == nullptr || (w.cols % 32) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols);
+            scale_row_bytes = static_cast<std::size_t>(w.cols / 32);
+            break;
         case weights::DenseFormat::q2_k:
             if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
             row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
@@ -138,6 +143,7 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
     weights::Dense out = w;
     out.data = base + byte_off;
     out.rows = rows;
+    out.swizzled_scales = nullptr;
     if (scale_row_bytes > 0) {
         out.scales = static_cast<const std::byte*>(w.scales) +
                      static_cast<std::size_t>(row_off) * scale_row_bytes;

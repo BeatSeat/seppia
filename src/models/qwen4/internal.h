@@ -373,6 +373,20 @@ inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, i
         out.scales = static_cast<const float*>(w.scales) + static_cast<std::size_t>(row_off);
         return out;
     }
+    if (w.format == weights::DenseFormat::mxfp8 && w.scales != nullptr && (w.cols % 32) == 0) {
+        if (w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const uint8_t*>(w.scales) +
+                     static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        if (w.swizzled_scales != nullptr && (row_off % 128) == 0 && (out.rows % 128) == 0) {
+            const std::size_t k_sf_tiles = static_cast<std::size_t>(((w.cols / 32) + 3) / 4);
+            out.swizzled_scales = static_cast<const uint8_t*>(w.swizzled_scales) +
+                                  static_cast<std::size_t>(row_off / 128) * k_sf_tiles * 512u;
+        } else {
+            out.swizzled_scales = nullptr;
+        }
+        return out;
+    }
     if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && (w.cols % 32) == 0) {
         if (w.zeros != nullptr) return std::nullopt;
         out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
@@ -848,11 +862,13 @@ class Qwen4Runtime final : public ModelRuntime {
     struct QuantAct {
         void* data = nullptr;
         const float* scales = nullptr;
+        const uint8_t* swizzled_scales = nullptr;
         std::size_t ws_bytes = 0;
         int rows = 0;
         int m_pad = 0;
         int cols = 0;
         bool is_fp8 = false;
+        bool is_mxfp8 = false;
         bool is_q8_small = false;
         bool has_sum = false;
         bool active = false;

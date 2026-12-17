@@ -503,6 +503,25 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream);
 
+inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+    const std::size_t rows_pad = (static_cast<std::size_t>(rows) + 127u) & ~std::size_t{127u};
+    const std::size_t k_sf = static_cast<std::size_t>(cols >> 5);
+    const std::size_t k_sf_pad = (k_sf + 3u) & ~std::size_t{3u};
+    return rows_pad * k_sf_pad;
+}
+
+inline constexpr bool supports_mxfp8_cublaslt_shape(const weights::Dense& w, int m,
+                                                    const gpu::Facts& facts) noexcept {
+    return facts.has_block_scaled_mma && w.format == weights::DenseFormat::mxfp8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 64 &&
+           w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 && (w.cols % 32) == 0;
+}
+
+void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, uint8_t* out_fp8,
+                         uint8_t* out_scales_linear, uint8_t* out_scales_swz, Stream stream);
+
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
                        int8_t* out_i8, float* out_scales, Stream stream);
 

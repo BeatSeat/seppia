@@ -17,6 +17,7 @@ namespace seppia::nn {
 namespace {
 
 enum class LinearPath : uint8_t {
+    mxfp8_lt,
     block_gemm_120a,
     mx_mma,
     fp8_a16,
@@ -42,6 +43,11 @@ bool can_native_fp8(const weights::Dense& w, int step, const gpu::Facts& facts) 
            w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
            step > kernels::dense::k_fp8_a16_max_m && w.rows >= 64 && w.cols >= 256 &&
            (w.cols % 16) == 0;
+}
+
+bool can_native_mxfp8_lt(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
+    return kernels::dense::supports_mxfp8_cublaslt_shape(w, step, facts) &&
+           kernels::blas::supports_mxfp8_gemm();
 }
 
 bool can_w8a8_linear(const weights::Dense& w) noexcept {
@@ -92,6 +98,7 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
 
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
                             const gpu::Paths& paths) noexcept {
+    if (can_native_mxfp8_lt(w, step, facts)) return LinearPath::mxfp8_lt;
     if (kernels::dense::supports_block_gemm_120a(w, step, facts, paths)) {
         return LinearPath::block_gemm_120a;
     }
@@ -159,6 +166,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const int step = detail::effective_chunk(rows, lin.chunk_rows);
     const LinearPath path = pick_linear_path(lin.w, step, facts, paths);
 
+    const bool use_mxfp8_lt = (path == LinearPath::mxfp8_lt);
     const bool use_block_120a = (path == LinearPath::block_gemm_120a);
     const bool use_mx_mma = (path == LinearPath::mx_mma);
     const bool use_fp8_a16 = (path == LinearPath::fp8_a16);
@@ -196,8 +204,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     auto w_i8_scales = (use_w8a8 && !w_native_i8) ? c.alloc<float>(out_cols, 1) : Tensor<float>{};
     auto w_fp8_pad = pad_fp8_n ? c.alloc<uint8_t>(fp8_n_pad, in_cols) : Tensor<uint8_t>{};
     auto w_fp8_scales_pad = pad_fp8_n ? c.alloc<float>(fp8_n_pad, 1) : Tensor<float>{};
-    auto blas_ws = (use_native_fp8 || use_bf16) ? c.alloc_ws(lin.blas_workspace_bytes)
-                                                : Workspace{};
+    auto blas_ws = (use_mxfp8_lt || use_native_fp8 || use_bf16)
+                       ? c.alloc_ws(lin.blas_workspace_bytes)
+                       : Workspace{};
     const void* w_bf16 = lin.w.data;
     const void* w_fp8_ptr = lin.w.data;
     const float* w_fp8_scales = static_cast<const float*>(lin.w.scales);
@@ -270,8 +279,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             use_fp8_a16 ? kernels::dense::fp8_a16_scratch_bytes(out_cols, in_cols, n, facts) : 0;
         auto fp8_a16_ws = fp8_a16_ws_bytes > 0 ? c.alloc_ws(fp8_a16_ws_bytes) : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
+        const bool run_mxfp8 = use_mxfp8_lt && n >= 16;
         const bool run_fp8 = use_native_fp8 && n >= 16;
-        const int m_pad = run_fp8 ? math::align_up(n, 16) : 0;
+        const int m_pad = (run_mxfp8 || run_fp8) ? math::align_up(n, 16) : 0;
         const bool pad_y_fp8 = run_fp8 && (m_pad != n || pad_fp8_n);
         auto y_bf16_pad =
             pad_bf16_n ? c.alloc<__nv_bfloat16>(n, bf16_n_pad) : Tensor<__nv_bfloat16>{};
@@ -281,13 +291,19 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 (void)c.alloc<int8_t>(n, in_cols);
                 (void)c.alloc<float>(n, 1);
             }
+            if (run_mxfp8) {
+                auto mx_sc = c.scope();
+                (void)c.alloc<uint8_t>(m_pad, in_cols);
+                (void)c.alloc_ws(kernels::dense::mxfp8_swizzled_scale_bytes(m_pad, in_cols));
+                if (m_pad != n) (void)c.alloc<__nv_bfloat16>(m_pad, out_cols);
+            }
             if (run_fp8) {
                 auto fp8_sc = c.scope();
                 (void)c.alloc<uint8_t>(m_pad, in_cols);
                 (void)c.alloc<float>(m_pad, 1);
                 (void)c.alloc<__nv_bfloat16>(m_pad, fp8_n_pad);
             }
-            if (use_native_fp8) {
+            if (use_native_fp8 || use_mxfp8_lt) {
                 auto fb_sc = c.scope();
                 (void)c.alloc<__nv_bfloat16>(out_cols, in_cols);
             }
@@ -307,7 +323,31 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
         Tensor<__nv_bfloat16> gemm_dst = (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
         bool gemm_done = false;
-        if (use_block_120a) {
+        if (run_mxfp8) {
+            auto mx_sc = c.scope();
+            auto x_fp8 = c.alloc<uint8_t>(m_pad, in_cols);
+            auto x_sc_ws = c.alloc_ws(kernels::dense::mxfp8_swizzled_scale_bytes(m_pad, in_cols));
+            auto y_mx_pad = (m_pad != n) ? c.alloc<__nv_bfloat16>(m_pad, out_cols)
+                                         : Tensor<__nv_bfloat16>{};
+            kernels::dense::quantize_mxfp8_rows(in.data, n, m_pad, in_cols, x_fp8.data, nullptr,
+                                                static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+            Tensor<__nv_bfloat16> mx_dst = (m_pad != n) ? y_mx_pad : gemm_dst;
+            if (kernels::blas::mxfp8_gemm(x_fp8.data, x_sc_ws.data, in_cols, lin.w.data,
+                                          lin.w.swizzled_scales, in_cols, mx_dst.data, out_cols,
+                                          m_pad, out_cols, in_cols, blas_ws.data, blas_ws.bytes,
+                                          c.stream)) {
+                if (m_pad != n) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        gemm_dst.data, mx_dst.data,
+                        static_cast<std::size_t>(n) * out_cols * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, c.stream));
+                }
+                gemm_done = true;
+            } else {
+                perf::state().note("mxfp8_gemm_fallback",
+                                   "nn::Linear mxfp8_gemm unsupported; using bf16");
+            }
+        } else if (use_block_120a) {
             kernels::dense::block_gemm_120a(in.data, n, lin.w, gemm_dst.data, bg_ws.data,
                                             bg_ws.bytes, facts, paths, c.stream);
             gemm_done = true;
@@ -382,7 +422,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         if (!gemm_done) {
             auto fb_sc = c.scope();
             const void* w_ptr = w_bf16;
-            if (use_native_fp8) {
+            if (use_native_fp8 || use_mxfp8_lt) {
                 auto w_tmp = c.alloc<__nv_bfloat16>(out_cols, in_cols);
                 kernels::dense::dequant_rows(lin.w, w_tmp.data, c.stream);
                 w_ptr = w_tmp.data;
