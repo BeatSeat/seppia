@@ -236,9 +236,8 @@ struct HcPrefillCache {
     __nv_bfloat16* xn_bf16 = nullptr;
     int inj_slot = 0;
     int m_pad = 0;
+    bool enabled = false;
     bool valid = false;
-    bool has_inj = false;
-    kernels_q4::HcPrefillQuant quant_mode = kernels_q4::HcPrefillQuant::none;
 };
 static_assert(std::is_trivially_copyable_v<HcPrefillCache>);
 static_assert(!std::is_polymorphic_v<HcPrefillCache>);
@@ -926,9 +925,11 @@ class Qwen4Runtime final : public ModelRuntime {
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
 
-    bool wants_fused_prefill_hc(int tokens, bool& needs_xq, bool& needs_xn_bf16) const noexcept;
-    HcPrefillCache alloc_hc_prefill_cache(nn::Ctx& c, int tokens, bool needs_xq,
-                                          bool needs_xn_bf16) const;
+    HcPrefillCache init_hc_prefill_cache(nn::Ctx& c, int tokens) const;
+    void emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArgs ra,
+                              HcPrefillCache& hc_cache, const HcWeights* next_hc,
+                              bool need_next_inject, bool flip_inj_slot,
+                              float* explicit_inj_out = nullptr) const;
     const HcWeights* next_layer_hc(int layer_idx, int end_layer) const noexcept;
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,

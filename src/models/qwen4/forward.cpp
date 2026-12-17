@@ -119,6 +119,7 @@ struct HcPrefillPlan {
     weights::Dense inj_w{};
     kernels_q4::HcPrefillQuant quant_mode = kernels_q4::HcPrefillQuant::none;
     bool fuse_inject = false;
+    bool sep_inject_linear = false;
     bool supported = false;
 };
 
@@ -133,27 +134,27 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
     if (hc.has_merged_down_inject()) {
         const auto d_slice = slice_dense_rows(hc.down_inject, 0, hc_lowrank);
         const auto i_slice = slice_dense_rows(hc.down_inject, hc_lowrank, hc_count);
-        if (need_inject) {
-            if (d_slice && i_slice &&
-                kernels_q4::supports_hc_read_inject(*i_slice, hc_count, hidden)) {
-                plan.down_w = *d_slice;
-                plan.inj_w = *i_slice;
-                plan.fuse_inject = true;
-            } else {
-                plan.down_w = hc.down_inject;
-            }
+        if (need_inject && d_slice && i_slice &&
+            kernels_q4::supports_hc_read_inject(*i_slice, hc_count, hidden)) {
+            plan.down_w = *d_slice;
+            plan.inj_w = *i_slice;
+            plan.fuse_inject = true;
         } else {
-            plan.down_w = d_slice ? *d_slice : hc.down_inject;
+            plan.down_w = (!need_inject && d_slice) ? *d_slice : hc.down_inject;
         }
     } else {
         plan.down_w = hc.down;
         if (need_inject && kernels_q4::supports_hc_read_inject(hc.inject, hc_count, hidden)) {
             plan.inj_w = hc.inject;
             plan.fuse_inject = true;
+        } else if (need_inject && hc.inject.data != nullptr) {
+            plan.sep_inject_linear = true;
         }
     }
     if (plan.down_w.data == nullptr) return plan;
-    if (can_prefill_native_fp8(plan.down_w, tokens) && facts.has_fp8) {
+    if (plan.sep_inject_linear) {
+        plan.quant_mode = kernels_q4::HcPrefillQuant::none;
+    } else if (can_prefill_native_fp8(plan.down_w, tokens) && facts.has_fp8) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::fp8;
     } else if (plan.down_w.format == weights::DenseFormat::int8 &&
                plan.down_w.layout == weights::DenseLayout::row_major &&
@@ -162,8 +163,6 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
                facts.cc_major >= 8 && (plan.down_w.cols % 32) == 0 &&
                (reinterpret_cast<std::uintptr_t>(plan.down_w.data) & 15u) == 0u) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::int8;
-    } else {
-        plan.quant_mode = kernels_q4::HcPrefillQuant::none;
     }
     plan.supported = true;
     return plan;
@@ -1070,6 +1069,7 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             }
             return;
         }
+        SEPPIA_CHECK(!(reuse_x && x.data == nullptr), "qwen4::run_linear_bf16: cached fp8_gemm failed");
         perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
     } else if (use_prefill_w8a8(w, x.rows, cfg_.facts)) {
         auto sc = c.scope();
@@ -1392,16 +1392,15 @@ const HcWeights* Qwen4Runtime::next_layer_hc(int layer_idx, int end_layer) const
     return nullptr;
 }
 
-bool Qwen4Runtime::wants_fused_prefill_hc(int tokens, bool& needs_xq,
-                                          bool& needs_xn_bf16) const noexcept {
-    needs_xq = false;
-    needs_xn_bf16 = false;
+HcPrefillCache Qwen4Runtime::init_hc_prefill_cache(nn::Ctx& c, int tokens) const {
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
     const int hc_lowrank = eff_hc_lowrank(model_);
     if (tokens < k_hc_prefill_min_tokens || !kernels_q4::supports_hc_read_prefill(hidden, hc_count)) {
-        return false;
+        return {};
     }
+    bool needs_xq = false;
+    bool needs_xn_bf16 = false;
     auto check_hc = [&](const HcWeights& hc, bool need_inject) noexcept {
         const HcPrefillPlan p =
             plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts);
@@ -1411,25 +1410,17 @@ bool Qwen4Runtime::wants_fused_prefill_hc(int tokens, bool& needs_xq,
         } else {
             needs_xq = true;
         }
-        if (need_inject && !p.fuse_inject && !hc.has_merged_down_inject() &&
-            hc.inject.data != nullptr) {
-            needs_xn_bf16 = true;
-        }
         return true;
     };
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
-        if (!check_hc(lw.hc_attn, true) || !check_hc(lw.hc_mlp, true)) return false;
+        if (!check_hc(lw.hc_attn, true) || !check_hc(lw.hc_mlp, true)) return {};
     }
-    if (num_taps_ > 0 && !check_hc(weights_->hc_head, false)) return false;
-    return true;
-}
+    if (num_taps_ > 0 && !check_hc(weights_->hc_head, false)) return {};
 
-HcPrefillCache Qwen4Runtime::alloc_hc_prefill_cache(nn::Ctx& c, int tokens, bool needs_xq,
-                                                    bool needs_xn_bf16) const {
-    const int hc_count = eff_hc_count(model_);
-    const int hc_dim = hc_count * model_.hidden;
+    const int hc_dim = hc_count * hidden;
     HcPrefillCache cache{};
+    cache.enabled = true;
     cache.rs = c.alloc<float>(tokens, hc_count).data;
     cache.inj[0] = c.alloc<float>(tokens, hc_count).data;
     cache.inj[1] = c.alloc<float>(tokens, hc_count).data;
@@ -1442,6 +1433,51 @@ HcPrefillCache Qwen4Runtime::alloc_hc_prefill_cache(nn::Ctx& c, int tokens, bool
         cache.xn_bf16 = c.alloc<__nv_bfloat16>(tokens, hc_dim).data;
     }
     return cache;
+}
+
+void Qwen4Runtime::emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArgs ra,
+                                        HcPrefillCache& hc_cache, const HcWeights* next_hc,
+                                        bool need_next_inject, bool flip_inj_slot,
+                                        float* explicit_inj_out) const {
+    const int tokens = ra.tokens;
+    const int hidden = model_.hidden;
+    const int hc_count = eff_hc_count(model_);
+    const int hc_dim = hc_count * hidden;
+    ra.hidden = hidden;
+    ra.hc_count = hc_count;
+    ra.eps = model_.rms_norm_eps;
+    const HcPrefillPlan next_plan =
+        (next_hc != nullptr)
+            ? plan_hc_prefill(*next_hc, need_next_inject, tokens, hidden, hc_count,
+                              eff_hc_lowrank(model_), cfg_.facts)
+            : HcPrefillPlan{};
+    const bool do_read = (next_hc != nullptr && next_plan.supported);
+    const int next_slot = flip_inj_slot ? (hc_cache.inj_slot ^ 1) : hc_cache.inj_slot;
+    float* const next_inj_dst =
+        explicit_inj_out != nullptr ? explicit_inj_out : hc_cache.inj[next_slot];
+    if (!c.is_measuring()) {
+        if (do_read) {
+            ra.next_norm_w = next_hc->norm;
+            ra.next_inject = next_plan.fuse_inject ? next_plan.inj_w : weights::Dense{};
+            ra.rs_out = hc_cache.rs;
+            ra.xn_bf16_out = (next_plan.quant_mode == kernels_q4::HcPrefillQuant::none)
+                                 ? hc_cache.xn_bf16
+                                 : nullptr;
+            ra.xq_out = hc_cache.xq;
+            ra.xs_out = hc_cache.xs;
+            ra.next_inject_out = next_plan.fuse_inject ? next_inj_dst : nullptr;
+            ra.quant_mode = next_plan.quant_mode;
+        }
+        kernels_q4::hc_read_prefill(ra, c.stream);
+        if (do_read && next_plan.quant_mode == kernels_q4::HcPrefillQuant::fp8 &&
+            hc_cache.m_pad > tokens) {
+            zero_pad_tail(static_cast<uint8_t*>(hc_cache.xq), tokens, hc_cache.m_pad, hc_dim,
+                          c.stream);
+            zero_pad_tail(hc_cache.xs, tokens, hc_cache.m_pad, 1, c.stream);
+        }
+    }
+    hc_cache.inj_slot = next_slot;
+    hc_cache.valid = do_read;
 }
 
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
@@ -1470,92 +1506,23 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         const HcPrefillPlan plan =
             plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts);
         if (plan.supported) {
-            const bool need_sep_inj_linear =
-                need_inject && !plan.fuse_inject && !hc.has_merged_down_inject() &&
-                hc.inject.data != nullptr;
             if (!hc_cache->valid) {
-                if (!c.is_measuring()) {
-                    kernels_q4::HcReadPrefillArgs ra{};
-                    ra.hc_state_ro = hc_state.data;
-                    ra.tokens = tokens;
-                    ra.hidden = hidden;
-                    ra.hc_count = hc_count;
-                    ra.eps = model_.rms_norm_eps;
-                    ra.next_norm_w = hc.norm;
-                    ra.next_inject = plan.fuse_inject ? plan.inj_w : weights::Dense{};
-                    ra.rs_out = hc_cache->rs;
-                    ra.xn_bf16_out = (plan.quant_mode == kernels_q4::HcPrefillQuant::none ||
-                                      need_sep_inj_linear)
-                                         ? hc_cache->xn_bf16
-                                         : nullptr;
-                    ra.xq_out = hc_cache->xq;
-                    ra.xs_out = hc_cache->xs;
-                    ra.next_inject_out = plan.fuse_inject ? inject_out : nullptr;
-                    ra.quant_mode = plan.quant_mode;
-                    kernels_q4::hc_read_prefill(ra, c.stream);
-                    if (plan.quant_mode == kernels_q4::HcPrefillQuant::fp8 &&
-                        hc_cache->m_pad > tokens) {
-                        zero_pad_tail(static_cast<uint8_t*>(hc_cache->xq), tokens, hc_cache->m_pad,
-                                      hc_dim, c.stream);
-                        zero_pad_tail(hc_cache->xs, tokens, hc_cache->m_pad, 1, c.stream);
-                    }
-                }
-                hc_cache->valid = true;
-                hc_cache->has_inj = plan.fuse_inject;
-                hc_cache->quant_mode = plan.quant_mode;
+                kernels_q4::HcReadPrefillArgs ra{};
+                ra.hc_state_ro = hc_state.data;
+                ra.tokens = tokens;
+                emit_hc_read_prefill(c, ra, *hc_cache, &hc, need_inject, false, inject_out);
             }
 
             auto raw_lo = c.alloc<__nv_bfloat16>(tokens, plan.down_w.rows);
             if (plan.quant_mode == kernels_q4::HcPrefillQuant::fp8) {
-                auto sc = c.scope();
-                const int m_pad = hc_cache->m_pad;
-                const int n_pad = math::align_up(plan.down_w.rows, 16);
-                const bool zero_copy_w = (n_pad == plan.down_w.rows);
-                const bool need_y_pad = (m_pad != tokens) || (n_pad != plan.down_w.rows);
-                auto w_fp8 = zero_copy_w ? nn::Tensor<uint8_t>{}
-                                         : c.alloc<uint8_t>(n_pad, plan.down_w.cols);
-                auto y_pad = (need_y_pad || c.is_measuring())
-                                 ? c.alloc<__nv_bfloat16>(m_pad, n_pad)
-                                 : raw_lo;
-                auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
-                if (!c.is_measuring()) {
-                    const void* w_q_ptr = zero_copy_w ? plan.down_w.data : w_fp8.data;
-                    const auto* w_s_ptr = static_cast<const float*>(plan.down_w.scales);
-                    if (!zero_copy_w) {
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            w_fp8.data, plan.down_w.data,
-                            static_cast<std::size_t>(plan.down_w.rows) * plan.down_w.cols,
-                            cudaMemcpyDeviceToDevice, c.stream));
-                        zero_pad_tail(w_fp8.data, plan.down_w.rows, n_pad, plan.down_w.cols,
-                                      c.stream);
-                    }
-                    bool gemm_ok =
-                        !need_y_pad &&
-                        kernels::blas::fp8_gemm(hc_cache->xq, hc_dim, w_q_ptr, hc_dim, y_pad.data,
-                                                n_pad, false, m_pad, n_pad, hc_dim, false,
-                                                blas_ws.data, blas_ws.bytes, c.stream,
-                                                cfg_.profile.precision.paths.prefill_gemm,
-                                                cfg_.facts.sms, w_s_ptr, hc_cache->xs);
-                    if (!gemm_ok) {
-                        gemm_ok = kernels::blas::fp8_gemm(
-                            hc_cache->xq, hc_dim, w_q_ptr, hc_dim, y_pad.data, n_pad, false, m_pad,
-                            n_pad, hc_dim, false, blas_ws.data, blas_ws.bytes, c.stream,
-                            cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
-                        if (gemm_ok) {
-                            if (!need_y_pad && (plan.down_w.rows % 8) == 0) {
-                                kernels::dense::scale_bf16_rows_cols(
-                                    raw_lo.data, plan.down_w.rows, hc_cache->xs, w_s_ptr, tokens,
-                                    plan.down_w.rows, c.stream);
-                            } else {
-                                kernels_q4::scale_bf16_unpad(y_pad.data, n_pad, raw_lo.data,
-                                                             plan.down_w.rows, hc_cache->xs,
-                                                             w_s_ptr, tokens, plan.down_w.rows,
-                                                             c.stream);
-                            }
-                        }
-                    }
-                    SEPPIA_CHECK(gemm_ok, "qwen4::run_hc_mix: cached fp8_gemm failed");
-                }
+                const QuantAct qa{.data = hc_cache->xq,
+                                  .scales = hc_cache->xs,
+                                  .rows = tokens,
+                                  .m_pad = hc_cache->m_pad,
+                                  .cols = hc_dim,
+                                  .is_fp8 = true,
+                                  .active = true};
+                run_linear_bf16(c, plan.down_w, {nullptr, tokens, hc_dim}, raw_lo, &qa);
             } else if (plan.quant_mode == kernels_q4::HcPrefillQuant::int8) {
                 auto sc = c.scope();
                 const bool unpack_w = tokens >= 1024;
@@ -1583,7 +1550,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
             const bool merged_tail =
                 need_inject && !plan.fuse_inject && plan.down_w.rows == hc_lowrank + hc_count;
             nn::Tensor<__nv_bfloat16> raw_inj{};
-            if (need_sep_inj_linear) {
+            if (plan.sep_inject_linear) {
                 const nn::Tensor<const __nv_bfloat16> xn_view{hc_cache->xn_bf16, tokens, hc_dim};
                 raw_inj = run_linear_bf16(c, hc.inject, xn_view);
             }
@@ -1592,9 +1559,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 const bool up_is_fp8 = (hc.up.format == weights::DenseFormat::fp8);
                 auto lq = c.alloc<uint8_t>(tokens, hc_lowrank);
                 auto ls = c.alloc<float>(tokens, 1);
+                auto lo_tmp = plan.sep_inject_linear ? c.alloc<__nv_bfloat16>(tokens, hc_lowrank)
+                                                     : nn::Tensor<__nv_bfloat16>{};
                 if (!c.is_measuring()) {
-                    if (need_sep_inj_linear) {
-                        auto lo_tmp = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
+                    if (plan.sep_inject_linear) {
                         kernels_q4::hc_silu_div_and_inject(raw_lo.data, raw_inj.data, lo_tmp.data,
                                                            inject_out, tokens, hc_lowrank, hc_count,
                                                            false, c.stream);
@@ -2673,56 +2641,17 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
         moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax);
-        const HcPrefillPlan next_plan =
-            (next_hc != nullptr)
-                ? plan_hc_prefill(*next_hc, true, tokens, hidden, hc_count, eff_hc_lowrank(model_),
-                                  cfg_.facts)
-                : HcPrefillPlan{};
-        const bool do_read = (next_hc != nullptr && next_plan.supported);
-        const int next_slot = hc_cache->inj_slot ^ 1;
-        if (!c.is_measuring()) {
-            kernels_q4::HcReadPrefillArgs ra{};
-            ra.hc_state = hc_state.data;
-            ra.tokens = tokens;
-            ra.hidden = hidden;
-            ra.hc_count = hc_count;
-            ra.eps = model_.rms_norm_eps;
-            ra.moe_down_bf16 = down_buf.data;
-            ra.moe_wts = wts.data;
-            ra.moe_top_k = shape.top_k;
-            ra.shared_out = shared_out.data;
-            ra.shared_gate_logit = shared_gate.data;
-            ra.inject_in = inject_w;
-            ra.cvec_dir = cvec_dir;
-            if (do_read) {
-                const bool need_sep_inj_linear = !next_plan.fuse_inject &&
-                                                 !next_hc->has_merged_down_inject() &&
-                                                 next_hc->inject.data != nullptr;
-                ra.next_norm_w = next_hc->norm;
-                ra.next_inject = next_plan.fuse_inject ? next_plan.inj_w : weights::Dense{};
-                ra.rs_out = hc_cache->rs;
-                ra.xn_bf16_out = (next_plan.quant_mode == kernels_q4::HcPrefillQuant::none ||
-                                  need_sep_inj_linear)
-                                     ? hc_cache->xn_bf16
-                                     : nullptr;
-                ra.xq_out = hc_cache->xq;
-                ra.xs_out = hc_cache->xs;
-                ra.next_inject_out = next_plan.fuse_inject ? hc_cache->inj[next_slot] : nullptr;
-                ra.quant_mode = next_plan.quant_mode;
-            }
-            kernels_q4::hc_read_prefill(ra, c.stream);
-            if (do_read && next_plan.quant_mode == kernels_q4::HcPrefillQuant::fp8 &&
-                hc_cache->m_pad > tokens) {
-                const int hc_dim = hc_count * hidden;
-                zero_pad_tail(static_cast<uint8_t*>(hc_cache->xq), tokens, hc_cache->m_pad, hc_dim,
-                              c.stream);
-                zero_pad_tail(hc_cache->xs, tokens, hc_cache->m_pad, 1, c.stream);
-            }
-        }
-        hc_cache->inj_slot = next_slot;
-        hc_cache->valid = do_read;
-        hc_cache->has_inj = do_read && next_plan.fuse_inject;
-        hc_cache->quant_mode = do_read ? next_plan.quant_mode : kernels_q4::HcPrefillQuant::none;
+        kernels_q4::HcReadPrefillArgs ra{};
+        ra.hc_state = hc_state.data;
+        ra.tokens = tokens;
+        ra.moe_down_bf16 = down_buf.data;
+        ra.moe_wts = wts.data;
+        ra.moe_top_k = shape.top_k;
+        ra.shared_out = shared_out.data;
+        ra.shared_gate_logit = shared_gate.data;
+        ra.inject_in = inject_w;
+        ra.cvec_dir = cvec_dir;
+        emit_hc_read_prefill(c, ra, *hc_cache, next_hc, true, true);
         return;
     }
 
@@ -2735,10 +2664,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
                                     nullptr, nullptr, cvec_dir);
     }
-    if (hc_cache != nullptr) {
-        hc_cache->valid = false;
-        hc_cache->has_inj = false;
-    }
+    if (hc_cache != nullptr) hc_cache->valid = false;
 }
 
 void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
@@ -2762,10 +2688,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                       batch_slots);
         hc_norm_valid = false;
         hc_q8_valid = false;
-        if (hc_cache != nullptr) {
-            hc_cache->valid = false;
-            hc_cache->has_inj = false;
-        }
+        if (hc_cache != nullptr) hc_cache->valid = false;
     }
 
     const int prev_slot =
@@ -2812,50 +2735,12 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                 deferred, slot_id, prefill_slices, batch_slots, hc_write_ptr);
         hc_q8_valid = false;
         if (hc_cache != nullptr) {
-            const HcPrefillPlan mlp_plan =
-                plan_hc_prefill(lw.hc_mlp, true, tokens, hidden, hc_count, eff_hc_lowrank(model_),
-                                cfg_.facts);
-            const int next_slot = hc_cache->inj_slot ^ 1;
-            if (!c.is_measuring()) {
-                const bool need_sep_inj_linear = !mlp_plan.fuse_inject &&
-                                                 !lw.hc_mlp.has_merged_down_inject() &&
-                                                 lw.hc_mlp.inject.data != nullptr;
-                kernels_q4::HcReadPrefillArgs ra{};
-                ra.hc_state = hc_state.data;
-                ra.tokens = tokens;
-                ra.hidden = hidden;
-                ra.hc_count = hc_count;
-                ra.eps = model_.rms_norm_eps;
-                ra.block_bf16 = attn_out.data;
-                ra.inject_in = inj_ptr;
-                if (mlp_plan.supported) {
-                    ra.next_norm_w = lw.hc_mlp.norm;
-                    ra.next_inject = mlp_plan.fuse_inject ? mlp_plan.inj_w : weights::Dense{};
-                    ra.rs_out = hc_cache->rs;
-                    ra.xn_bf16_out = (mlp_plan.quant_mode == kernels_q4::HcPrefillQuant::none ||
-                                      need_sep_inj_linear)
-                                         ? hc_cache->xn_bf16
-                                         : nullptr;
-                    ra.xq_out = hc_cache->xq;
-                    ra.xs_out = hc_cache->xs;
-                    ra.next_inject_out = mlp_plan.fuse_inject ? hc_cache->inj[next_slot] : nullptr;
-                    ra.quant_mode = mlp_plan.quant_mode;
-                }
-                kernels_q4::hc_read_prefill(ra, c.stream);
-                if (mlp_plan.supported &&
-                    mlp_plan.quant_mode == kernels_q4::HcPrefillQuant::fp8 &&
-                    hc_cache->m_pad > tokens) {
-                    const int hc_dim = hc_count * hidden;
-                    zero_pad_tail(static_cast<uint8_t*>(hc_cache->xq), tokens, hc_cache->m_pad,
-                                  hc_dim, c.stream);
-                    zero_pad_tail(hc_cache->xs, tokens, hc_cache->m_pad, 1, c.stream);
-                }
-            }
-            hc_cache->inj_slot = next_slot;
-            hc_cache->valid = mlp_plan.supported;
-            hc_cache->has_inj = mlp_plan.supported && mlp_plan.fuse_inject;
-            hc_cache->quant_mode =
-                mlp_plan.supported ? mlp_plan.quant_mode : kernels_q4::HcPrefillQuant::none;
+            kernels_q4::HcReadPrefillArgs ra{};
+            ra.hc_state = hc_state.data;
+            ra.tokens = tokens;
+            ra.block_bf16 = attn_out.data;
+            ra.inject_in = inj_ptr;
+            emit_hc_read_prefill(c, ra, *hc_cache, &lw.hc_mlp, true, true);
             hc_norm_valid = false;
         } else if (use_hc_write) {
             hc_norm_valid = false;
@@ -3422,14 +3307,10 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
     nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
                               state_->prefill_scratch.capacity_bytes(), stream_.get());
     auto hc_state = c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
-    bool hc_needs_xq = false;
-    bool hc_needs_xn_bf16 = false;
-    const bool use_fused_hc = wants_fused_prefill_hc(total_tokens, hc_needs_xq, hc_needs_xn_bf16);
-    HcPrefillCache hc_cache =
-        use_fused_hc ? alloc_hc_prefill_cache(c, total_tokens, hc_needs_xq, hc_needs_xn_bf16)
-                     : HcPrefillCache{};
-    auto hc_norm = use_fused_hc ? nn::Tensor<__nv_bfloat16>{}
-                                : c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
+    HcPrefillCache hc_cache = init_hc_prefill_cache(c, total_tokens);
+    HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
+    auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
+                                    : c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
     auto taps =
         record_taps ? c.alloc<uint16_t>(total_tokens, num_taps_ * hidden) : nn::Tensor<uint16_t>{};
     auto mrope_dev =
@@ -3506,7 +3387,7 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
                   record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr,
                   packed_slices ? 0 : slices[0].kv.slot_id,
                   packed_slices ? nullptr : slices[0].kv.block_table, kv_slices, nullptr,
-                  use_fused_hc ? &hc_cache : nullptr, next_layer_hc(il, model_.num_layers));
+                  hc_cache_ptr, next_layer_hc(il, model_.num_layers));
         if (il == ple_layer && use_ple_async) {
             const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
             state_->ple_consumed_event[slot_idx].record(stream_.get());
@@ -3520,8 +3401,7 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
     if (record_taps && last_slot >= 0) {
         bool dummy_q8 = false;
         final_h_all = run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false,
-                                 taps.data, num_taps_, last_slot, dummy_q8,
-                                 use_fused_hc ? &hc_cache : nullptr);
+                                 taps.data, num_taps_, last_slot, dummy_q8, hc_cache_ptr);
     }
 
     emit_prefill_logits(c, hc_state,
