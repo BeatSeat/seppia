@@ -240,6 +240,10 @@ class Loop {
                                                 int max_draft_tokens) noexcept;
     int max_slot_draft_tokens(const ActiveReq& active_req, int active_decode_count,
                               int max_verify_rows, int drafter_max_tokens) const noexcept;
+    int batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices, int max_neural_slots,
+                                   int eff_verify_cap, int drafter_max_tokens,
+                                   const int* max_allowed_drafts = nullptr,
+                                   const bool* suffix_strong = nullptr) const noexcept;
     int reap_pending_batch_draft(std::span<const std::size_t> decode_indices,
                                  std::span<const bool> neural_eligible,
                                  std::span<const int> max_allowed_drafts, bool allow_spec,
@@ -253,8 +257,9 @@ class Loop {
     void commit_batch_results(std::span<const std::size_t> decode_indices,
                               std::span<const models::SlotInput> slot_inputs,
                               const models::BatchResult& batch_result, bool used_spec,
-                              bool record_taps, int max_neural_slots, int max_suffix_slots,
-                              int max_verify_rows, int drafter_max_tokens, int stride_tokens);
+                              int batch_tree_nodes, bool record_taps, int max_neural_slots,
+                              int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
+                              int stride_tokens);
     void launch_next_batch_draft(std::span<const std::size_t> surviving_active_indices,
                                  int max_neural_slots, int max_suffix_slots, int max_verify_rows,
                                  int drafter_max_tokens, int stride_tokens);
