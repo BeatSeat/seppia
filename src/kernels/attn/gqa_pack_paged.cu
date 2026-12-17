@@ -683,8 +683,10 @@ void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream) {
     constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
     const int64_t old_b =
         std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
-    const int64_t new_b = std::max<int64_t>(
-        k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4);
+    const int64_t n_end = args.pos0 + args.tokens;
+    const int64_t seal_hi = std::max<int64_t>(kv::seal_boundary(static_cast<int>(n_end)),
+                                              n_end - k_seal_delta + k_seal_blk - 1);
+    const int64_t new_b = std::max<int64_t>(k_sink_blocks, seal_hi >> 4);
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
 
     if (n_blocks > 0) {
