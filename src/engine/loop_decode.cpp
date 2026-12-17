@@ -1189,6 +1189,7 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
 }
 
 void Loop::step_batched_decode() {
+    runtime_.sync_pending_draft_prompt();
     std::vector<std::size_t> decode_indices;
     decode_indices.reserve(active_.size());
     for (std::size_t i = 0; i < active_.size(); ++i) {

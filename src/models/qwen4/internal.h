@@ -977,7 +977,7 @@ class Qwen4Runtime final : public ModelRuntime {
     uint8_t current_step_flags(bool paged, bool sparse_qsa = false,
                                bool draft_ctx_proj = false) const noexcept;
     void set_l2_window_suspended(bool suspend) noexcept;
-    void sync_pending_draft_prompt() noexcept;
+    void sync_pending_draft_prompt() noexcept override;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};

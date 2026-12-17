@@ -47,6 +47,10 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
+    void sync_pending_draft_prompt() noexcept override {
+        if (draft_prompt_pending) ++draft_prompt_joins;
+        draft_prompt_pending = false;
+    }
     std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
@@ -99,6 +103,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     models::PrefillResult prefill(const models::PrefillRequest& req,
                                   draft::Drafter* drafter) override {
         ++prefill_calls;
+        draft_prompt_pending = false;
         if (on_prefill) on_prefill(req);
         if (prefill_delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(prefill_delay_ms));
@@ -111,6 +116,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 st.pos = req.start_pos + static_cast<int>(req.tokens.size());
                 if (drafter != nullptr) {
                     drafter->observe_slot(req.slot_id, req.start_pos, req.tokens, nullptr, nullptr);
+                    draft_prompt_pending = (req.slot_id == 0);
                 }
             }
         }
@@ -166,6 +172,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                                                 const models::SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/,
                                                 int /*bitmask_stride_words*/) override {
+        draft_prompt_pending = false;
         {
             std::lock_guard<std::mutex> lock(record_mu_);
             sampled_slots.push_back(slot_id);
@@ -180,6 +187,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
         ++batch_steps;
+        draft_prompt_pending = false;
         const int batch_rows =
             req.verify_bucket_rows > 0 ? req.verify_bucket_rows : req.bucket_slots;
         const int max_rows = std::max(spec_.max_slots, spec_.max_spec_verify_rows);
@@ -302,6 +310,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     bool has_vision_override = false;
+    bool draft_prompt_pending = false;
+    int draft_prompt_joins = 0;
     int32_t poison_tag = 0;
     int poison_at_pos = 0;
     int prefill_delay_ms = 0;
@@ -371,9 +381,10 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
             tags_[static_cast<std::size_t>(slot_id)] = tokens[0];
         }
     }
-    void propose_slots(draft::Source /*source*/, std::span<const draft::ProposeSlot> slots,
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens, Stream) override {
+        if (on_propose) on_propose(source);
         for (std::size_t i = 0; i < slots.size(); ++i) {
             const auto& ps = slots[i];
             const int32_t tag =
@@ -407,6 +418,7 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 
     draft::SlotCaps caps_override{32, 64, 3};
+    std::function<void(draft::Source)> on_propose;
     int init_slots_calls = 0;
     int last_neural_slots = 0;
     int last_suffix_slots = 0;
@@ -1587,6 +1599,63 @@ void test_batch_draft_overlap_cancel_safety() {
     }
 }
 
+void test_batch_draft_waits_for_slot0_prompt_ingest() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.max_neural_spec_slots = 2;
+    spec.max_spec_verify_rows = 8;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({2, 256, 256, 0, 8});
+    FakeMultiSlotDrafter drafter;
+    drafter.caps_override = {2, 0, 0};
+    drafter.init_slots(2, 0, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    std::atomic<bool> slot0_prefilling{false};
+    std::atomic<bool> other_slot_decoding{false};
+    std::atomic<int> unjoined_drafts{0};
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        if (req.slot_id != 0) return;
+        slot0_prefilling.store(true);
+        if (!other_slot_decoding.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest&) { other_slot_decoding.store(true); };
+    drafter.on_propose = [&](draft::Source source) {
+        if (source == draft::Source::neural && runtime.draft_prompt_pending) ++unjoined_drafts;
+    };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 16;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    std::thread long_prompt([&] {
+        std::vector<int32_t> ids(1024);
+        for (std::size_t k = 0; k < ids.size(); ++k) ids[k] = 100 + static_cast<int32_t>(k % 700);
+        Prompt p{};
+        p.ids = ids;
+        (void)loop.generate(p, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    });
+    while (!slot0_prefilling.load()) std::this_thread::yield();
+
+    std::vector<int32_t> ids(16, 7);
+    Prompt p{};
+    p.ids = ids;
+    (void)loop.generate(p, 96, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    long_prompt.join();
+
+    SEPPIA_TEST_EQ(unjoined_drafts.load(), 0);
+    SEPPIA_TEST_CHECK(runtime.draft_prompt_joins > 0);
+}
+
 void test_packed_burst_prefill_scheduling() {
     auto expected_tokens = [](int32_t tag, int prompt_len, int gen_len) {
         std::vector<int32_t> out;
@@ -2521,6 +2590,7 @@ int main() {
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
         test_batch_draft_overlap_cancel_safety();
+        test_batch_draft_waits_for_slot0_prompt_ingest();
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();
