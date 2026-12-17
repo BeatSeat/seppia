@@ -581,8 +581,9 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
     constexpr int k_d = 256;
-    constexpr int k_pre_len = 289;
+    constexpr int k_pre_len = 397;
     constexpr int k_dec_m = 4;
+    static_assert(kv::seal_boundary(k_pre_len + k_dec_m) > kv::seal_boundary(k_pre_len));
     constexpr int k_total = k_pre_len + k_dec_m;
     constexpr int k_max_pages = 32;
     constexpr int k_need_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
@@ -608,7 +609,7 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     DeviceArray<uint16_t> d_k_all(to_bf16(h_k_all)), d_v_all(to_bf16(h_v_all));
     DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_pre_len});
 
-    auto run_one = [&](const int32_t* bt, int max_p, std::vector<float>& out_pre,
+    auto run_one = [&](const int32_t* bt, int max_p, bool paged_pack, std::vector<float>& out_pre,
                        std::vector<float>& out_dec) {
         DeviceArray<uint8_t> d_k(k_max_pages * k_page_bytes);
         DeviceArray<uint8_t> d_v(k_max_pages * v_page_bytes);
@@ -635,7 +636,20 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
         pk.block_table = bt;
         pk.max_pages = max_p;
         pk.shape = shape;
-        attn::gqa_pack_kv(pk, ctx.stream.get());
+        if (paged_pack) {
+            attn::gqa_pack_kv_paged(
+                {.format = fmt, .k = pk.k, .v = pk.v, .tokens = k_pre_len, .pos0 = 0,
+                 .block_table = bt, .max_pages = max_p, .k_cache = pk.k_cache,
+                 .v_cache = pk.v_cache, .aux_cache = pk.aux_cache,
+                 .k_page_stride_bytes = static_cast<int64_t>(k_page_bytes),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_page_bytes),
+                 .aux_page_stride_bytes = static_cast<int64_t>(aux_page_bytes),
+                 .k_sink = pk.k_sink, .v_sink = pk.v_sink, .k_win = pk.k_win, .v_win = pk.v_win,
+                 .shape = shape},
+                ctx.stream.get());
+        } else {
+            attn::gqa_pack_kv(pk, ctx.stream.get());
+        }
 
         attn::GqaPrefill pre{};
         pre.q = d_q_pre.get();
@@ -709,15 +723,18 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
         out_dec = bf16_download(d_dec_out);
     };
 
-    std::vector<float> ref_pre, ref_dec, paged_pre, paged_dec;
-    run_one(nullptr, 0, ref_pre, ref_dec);
-    run_one(d_bt.get(), k_max_pages, paged_pre, paged_dec);
+    std::vector<float> ref_pre, ref_dec, paged_pre, paged_dec, api_pre, api_dec;
+    run_one(nullptr, 0, false, ref_pre, ref_dec);
+    run_one(d_bt.get(), k_max_pages, false, paged_pre, paged_dec);
+    run_one(d_bt.get(), k_max_pages, true, api_pre, api_dec);
 
     const std::vector<double> ref_pre_d(ref_pre.begin(), ref_pre.end());
     const std::vector<double> ref_dec_d(ref_dec.begin(), ref_dec.end());
     bool ok = true;
     ok &= OracleCheck{"gqa_solo_paged_prefill", 0.0, 0.0, 0.0}(paged_pre, ref_pre_d);
     ok &= OracleCheck{"gqa_solo_paged_decode", 0.0, 0.0, 0.0}(paged_dec, ref_dec_d);
+    ok &= OracleCheck{"gqa_solo_paged_pack_prefill", 0.0, 0.0, 0.0}(api_pre, ref_pre_d);
+    ok &= OracleCheck{"gqa_solo_paged_pack_decode", 0.0, 0.0, 0.0}(api_dec, ref_dec_d);
     return ok;
 }
 
