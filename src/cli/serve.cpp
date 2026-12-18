@@ -328,6 +328,7 @@ int serve(int argc, char** argv) {
             if (!lr.ok()) throw std::runtime_error("failed to load initial model: " + lr.detail);
             if (auto snap = router->find(specs[0].id); snap && snap->live) {
                 initial_stats = *snap->live;
+                vision_grid = snap->vision_grid;
                 has_vision = snap->has_vision;
             }
         }
