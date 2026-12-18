@@ -254,7 +254,7 @@ struct SoloStepArgs {
     float softcap = 0.0f;
     int32_t ple_prev[k_max_ple_ngram]{};
     int32_t ple_prev_count = 0;
-    int32_t pad = 0;
+    int32_t top_k = 0;
 };
 static_assert(std::is_trivially_copyable_v<SoloStepArgs>);
 static_assert(!std::is_polymorphic_v<SoloStepArgs>);

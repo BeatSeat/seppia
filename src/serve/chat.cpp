@@ -383,6 +383,27 @@ void ChatService::record_completed(const Job& job, std::string_view model_id, Ap
     }
 }
 
+namespace {
+
+Json sampling_defaults_json(const Sampling& s) {
+    Json sd{
+        {"temperature", s.temperature},
+        {"top_p", s.top_p},
+        {"min_p", s.min_p},
+        {"presence_penalty", s.presence_penalty},
+        {"frequency_penalty", s.frequency_penalty},
+        {"repeat_penalty", s.repeat_penalty},
+    };
+    if (s.top_k.has_value()) {
+        sd["top_k"] = *s.top_k;
+    } else {
+        sd["top_k"] = nullptr;
+    }
+    return sd;
+}
+
+}  // namespace
+
 Json ChatService::model_card(const ModelSnapshot& snap) const {
     return Json{
         {"id", snap.id},
@@ -394,6 +415,7 @@ Json ChatService::model_card(const ModelSnapshot& snap) const {
         {"input_modalities",
          (image_options_.enabled && snap.has_vision) ? Json::array({"text", "image"})
                                                      : Json::array({"text"})},
+        {"sampling_defaults", sampling_defaults_json(sampling_defaults_)},
     };
 }
 
@@ -432,15 +454,21 @@ Json ChatService::health_json(bool is_ready, bool is_draining) const {
 }
 
 Json ChatService::live_stats_json() const {
+    Json out;
+    bool found = false;
     for (const ModelSnapshot& s : router_.list()) {
         if (s.state == ModelState::ready && s.live.has_value()) {
             LiveStats live = *s.live;
             if (!s.id.empty()) live.model_id = s.id;
             if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = s.max_model_len;
-            return stats_json(live, s.queue);
+            out = stats_json(live, s.queue);
+            found = true;
+            break;
         }
     }
-    return stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+    if (!found) out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+    out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
+    return out;
 }
 
 void ChatService::handle_count_tokens(
