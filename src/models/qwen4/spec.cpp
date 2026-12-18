@@ -495,8 +495,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool use_fast_greedy = !constrain_round && supports_fast_greedy;
         const bool use_fast_topk = !constrain_round && supports_fast_topk;
         const bool round_tree_ok = !constrain_round && supports_tree_verify;
-        const bool can_mega_head =
-            use_fast_greedy || (use_fast_topk && sampler.params.top_k == k_graph_top_k);
+        const bool can_mega_head = use_fast_greedy || use_fast_topk;
         const WideVerifyPolicy wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
@@ -638,6 +637,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             in.solo_args.top_p = sampler.params.top_p;
             in.solo_args.min_p = sampler.params.min_p;
             in.solo_args.softcap = sampler.params.softcap;
+            in.solo_args.top_k = sampler.params.top_k;
 
             if (!tree_spec_staged) {
                 const void* const src_spec =

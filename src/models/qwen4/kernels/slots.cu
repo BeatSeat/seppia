@@ -970,7 +970,7 @@ __device__ __forceinline__ int32_t solo_sample_cdf_topk(const int32_t* ids, cons
 
 __global__ void __launch_bounds__(32)
 verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
-                                   const float* __restrict__ topk_vals, int top_k,
+                                   const float* __restrict__ topk_vals, int row_stride,
                                    const kernels::TreeSpec* __restrict__ tree_spec,
                                    const SoloStepArgs* __restrict__ args,
                                    kernels::head::AcceptResult* __restrict__ accept_out,
@@ -979,6 +979,7 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
     __shared__ float probs[kernels::head::k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int n_nodes = tree_spec->num_nodes;
+    const int eff_k = (args->top_k > 0 && args->top_k < row_stride) ? args->top_k : row_stride;
     const float temperature = args->temperature;
     const float top_p = args->top_p;
     const float min_p = args->min_p;
@@ -989,14 +990,14 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
     int accepted = 0;
     commit_out->path[0] = 0;
     for (;;) {
-        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * top_k;
-        const float* vals = topk_vals + static_cast<std::size_t>(cur) * top_k;
-        solo_compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
+        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * row_stride;
+        const float* vals = topk_vals + static_cast<std::size_t>(cur) * row_stride;
+        solo_compute_sorted_topk_probs(vals, eff_k, temperature, top_p, min_p, softcap, probs);
         const float u =
             static_cast<float>(kernels::head::detail::random_bits(
                 seed, counter + static_cast<unsigned long long>(accepted), 0x544F504Bu, 0u)) *
             (1.0f / 16777216.0f);
-        const int32_t pred = solo_sample_cdf_topk(ids, probs, top_k, u);
+        const int32_t pred = solo_sample_cdf_topk(ids, probs, eff_k, u);
         emitted_out[accepted] = pred;
         int next_c = -1;
         uint32_t cm = (pred >= 0) ? static_cast<uint32_t>(tree_spec->child_mask[cur]) : 0u;
