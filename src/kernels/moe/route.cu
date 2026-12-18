@@ -502,19 +502,15 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
         alt_bias_mask == nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, idx, wts, counts);
-    } else if (score == RouterScore::softmax) {
-        topk_generic_kernel<RouterScore::softmax><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, nullptr, nullptr, nullptr, tokens, shape.experts, shape.top_k,
-            routed_scaling_factor, idx, wts, counts);
-    } else if (score == RouterScore::sigmoid) {
-        topk_generic_kernel<RouterScore::sigmoid><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts, shape.top_k,
-            routed_scaling_factor, idx, wts, counts);
     } else {
-        topk_generic_kernel<RouterScore::softplus_sqrt>
-            <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-                logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts,
+        common::dispatch_router_score(score, [&](auto score_tag) {
+            constexpr RouterScore k_score = decltype(score_tag)::value;
+            topk_generic_kernel<k_score><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+                logits_f32, k_score == RouterScore::softmax ? nullptr : bias_f32,
+                k_score == RouterScore::softmax ? nullptr : bias_alt_f32,
+                k_score == RouterScore::softmax ? nullptr : alt_bias_mask, tokens, shape.experts,
                 shape.top_k, routed_scaling_factor, idx, wts, counts);
+        });
     }
     CUDA_CHECK(cudaGetLastError());
 }
