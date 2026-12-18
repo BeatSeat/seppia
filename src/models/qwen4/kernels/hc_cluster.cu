@@ -818,17 +818,18 @@ hc_silu_div_quant_kernel(const __nv_bfloat16* __restrict__ raw_lo, int src_strid
     amax = seppia::kernels::warp_reduce_max(amax);
 
     const std::size_t dst_row = static_cast<std::size_t>(t) * k_fuse_down_rows;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
     if constexpr (IsFp8) {
-        const float scale = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 0.0f;
-        const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        const float scale = valid ? (amax * (1.0f / 448.0f)) : 0.0f;
+        const float inv = valid ? (448.0f / amax) : 0.0f;
 #pragma unroll
         for (int i = 0; i < k_per; ++i) {
             lq_out[dst_row + i * 32 + lane] = seppia::kernels::fp8x::f32_to_e4m3(v[i] * inv);
         }
         if (lane == 0) ls_out[t] = scale;
     } else {
-        const float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-        const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        const float scale = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv = valid ? (127.0f / amax) : 0.0f;
 #pragma unroll
         for (int i = 0; i < k_per; ++i) {
             lq_out[dst_row + i * 32 + lane] =
@@ -1457,10 +1458,11 @@ hc_read_prefill_kernel(uint16_t* __restrict__ hc_state,
 
         if constexpr (QuantMode != HcPrefillQuant::none) {
             const float tok_amax = seppia::kernels::warp_reduce_max(sh_m[lane]);
+            const bool valid = (tok_amax > 1e-30f) && isfinite(tok_amax);
             uint8_t* const q_dst = xq_out + static_cast<std::size_t>(t) * k_fuse_width + col_off;
             if constexpr (QuantMode == HcPrefillQuant::fp8) {
-                const float scale = (tok_amax > 0.0f) ? (tok_amax * (1.0f / 448.0f)) : 0.0f;
-                const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                const float scale = valid ? (tok_amax * (1.0f / 448.0f)) : 0.0f;
+                const float inv = valid ? (448.0f / tok_amax) : 0.0f;
                 const uint32_t w_lo = seppia::kernels::fp8x::f32x4_to_e4m3x4(
                     v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
                 const uint32_t w_hi = seppia::kernels::fp8x::f32x4_to_e4m3x4(
@@ -1468,8 +1470,8 @@ hc_read_prefill_kernel(uint16_t* __restrict__ hc_state,
                 *reinterpret_cast<uint2*>(q_dst) = make_uint2(w_lo, w_hi);
                 if (tid == 0) xs_out[t] = scale;
             } else {
-                const float scale = (tok_amax > 0.0f) ? (tok_amax * (1.0f / 127.0f)) : 0.0f;
-                const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                const float scale = valid ? (tok_amax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = valid ? (127.0f / tok_amax) : 0.0f;
                 const uint32_t w_lo =
                     seppia::kernels::f32x4_to_i8x4(v[0], v[1], v[2], v[3], inv);
                 const uint32_t w_hi =

@@ -1134,7 +1134,8 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         const bool unpack_native_i8 = x.rows >= 1024;
         const bool zero_copy_w = !unpack_native_i8;
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&
-                             !prefill_act->is_fp8 && !prefill_act->is_q8_small &&
+                             !prefill_act->is_fp8 && !prefill_act->is_mxfp8 &&
+                             !prefill_act->is_q8_small &&
                              prefill_act->rows == x.rows && prefill_act->cols == w.cols;
         auto w_i8 = zero_copy_w ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(w.rows, w.cols);
         auto x_i8_local = reuse_x ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(x.rows, w.cols);

@@ -126,8 +126,9 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
         v[i] = isfinite(v[i]) ? v[i] : 0.0f;
         amax = fmaxf(amax, fabsf(v[i]));
     }
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const unsigned group_mask = 0xFu << ((tid & 31) & ~3);
+    amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 2));
 
     uint8_t ue8m0 = 0x7Fu;
     float inv = 0.0f;

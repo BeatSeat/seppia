@@ -594,7 +594,7 @@ bool supports_mxfp8_gemm(int device_id) noexcept {
             Descs d;
             constexpr int k_dim = 128;
             constexpr int k_mn = 16;
-            static const uint8_t dummy_sc[64] = {};
+            alignas(16) static const uint8_t dummy_sc[64] = {};
             const void* ptr = dummy_sc;
             const cublasOperation_t op_t = CUBLAS_OP_T;
             const cublasOperation_t op_n = CUBLAS_OP_N;

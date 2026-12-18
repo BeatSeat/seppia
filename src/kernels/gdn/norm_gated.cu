@@ -200,8 +200,9 @@ gdn_out_norm_token_kernel(const __nv_bfloat16* __restrict__ x,
     for (int w = 0; w < k_warps; ++w) row_max = fmaxf(row_max, s_max[w]);
 
     constexpr float k_qmax = k_is_fp8 ? 448.0f : 127.0f;
-    const float scale = row_max * (1.0f / k_qmax);
-    const float inv_s = row_max > 0.0f ? (k_qmax / row_max) : 0.0f;
+    const bool valid = (row_max > 1e-30f) && isfinite(row_max);
+    const float scale = valid ? (row_max * (1.0f / k_qmax)) : 0.0f;
+    const float inv_s = valid ? (k_qmax / row_max) : 0.0f;
     if (tid == 0) out_scales[tok] = scale;
 
 #pragma unroll

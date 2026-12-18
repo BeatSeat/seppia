@@ -2910,9 +2910,12 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    const weights::DenseFormat head_fmt =
+    weights::DenseFormat head_fmt =
         (cfg.policy.head == weights::DenseFormat::mxfp8) ? weights::DenseFormat::fp8
                                                          : cfg.policy.head;
+    if (head_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
+        head_fmt = weights::DenseFormat::int8;
+    }
     w->lm_head =
         ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false);
 

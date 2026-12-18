@@ -273,11 +273,9 @@ std::string trim_ascii(std::string_view s) {
     return std::string(s.substr(b, e - b));
 }
 
-bool is_disabled_env(std::string_view v) noexcept {
+bool is_disabled_env(std::string_view v) {
     if (v.size() != 3 && v.size() != 4) return false;
-    std::string low;
-    low.reserve(v.size());
-    for (char c : v) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    const std::string low = parse::ascii_lower(v);
     return low == "off" || low == "none";
 }
 
@@ -365,12 +363,17 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
     if (!fs::is_directory(repo_dir, ec)) return {};
 
     fs::path snap_dir;
-    const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
-    if (fs::is_regular_file(ref_file, ec)) {
-        const std::string sha = trim_ascii(os::read_text(ref_file));
-        if (!sha.empty()) {
-            const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
-            if (fs::is_directory(cand, ec)) snap_dir = cand;
+    const fs::path direct_snap = repo_dir / "snapshots" / os::path_from_utf8(rev);
+    if (fs::is_directory(direct_snap, ec)) {
+        snap_dir = direct_snap;
+    } else {
+        const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
+        if (fs::is_regular_file(ref_file, ec)) {
+            const std::string sha = trim_ascii(os::read_text(ref_file));
+            if (!sha.empty()) {
+                const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
+                if (fs::is_directory(cand, ec)) snap_dir = cand;
+            }
         }
     }
     if (snap_dir.empty()) {
