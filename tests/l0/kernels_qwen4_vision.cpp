@@ -703,16 +703,27 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
 
     const std::size_t row_bytes = q4::storage_row_bytes(storage, head_dim);
     const std::size_t blk_bytes =
-        storage == weights::Storage::fp8_e4m3
-            ? 32u
-            : (storage == weights::Storage::q8_0 ? 34u
-                                                 : (storage == weights::Storage::q4_1 ? 20u : 18u));
+        storage == weights::Storage::bf16
+            ? 64u
+            : (storage == weights::Storage::fp8_e4m3
+                   ? 32u
+                   : (storage == weights::Storage::q8_0
+                          ? 34u
+                          : (storage == weights::Storage::q4_1 ? 20u : 18u)));
     const int n_blocks = head_dim / 32;
     std::vector<uint8_t> table(static_cast<std::size_t>(pp.total_rows) * row_bytes);
     if (storage == weights::Storage::fp8_e4m3) {
         for (std::size_t i = 0; i < table.size(); ++i) {
             const uint32_t idx = static_cast<uint32_t>(i % 254u);
             table[i] = static_cast<uint8_t>(idx < 127u ? idx : (idx + 1u));
+        }
+    } else if (storage == weights::Storage::bf16) {
+        for (std::size_t i = 0; i + 1 < table.size(); i += 2) {
+            const float v =
+                static_cast<float>(static_cast<int>(rng.next() % 2048u) - 1024) / 64.0f;
+            const uint16_t bits = f32_to_bf16(v);
+            table[i] = static_cast<uint8_t>(bits & 0xFFu);
+            table[i + 1] = static_cast<uint8_t>(bits >> 8);
         }
     } else {
         for (uint64_t r = 0; r < pp.total_rows; ++r) {
@@ -767,8 +778,9 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     q4::hash_tokens(pp, tok_h, prev_h, row_ids);
 
     const bool is_fp8 = (storage == weights::Storage::fp8_e4m3);
-    const double rel_bar = is_fp8 ? (1.0 / 128.0) : 2e-2;
-    const double abs_bar = is_fp8 ? 1e-6 : 1e-2;
+    const bool is_bf16 = (storage == weights::Storage::bf16);
+    const double rel_bar = is_fp8 ? (1.0 / 128.0) : (is_bf16 ? 0.0 : 2e-2);
+    const double abs_bar = is_fp8 ? 1e-6 : (is_bf16 ? 0.0 : 1e-2);
 
     const std::size_t out_elems = static_cast<std::size_t>(tokens) * pp.embed_dim;
     std::vector<double> ref(out_elems);
@@ -779,6 +791,13 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             for (int d = 0; d < head_dim; ++d) {
                 dst_row[d] = static_cast<double>(
                     bf16_to_f32(f32_to_bf16(fp8_e4m3_to_f32(src_row[d]) * fp8_scale)));
+            }
+        } else if (is_bf16) {
+            for (int d = 0; d < head_dim; ++d) {
+                const uint16_t bits = static_cast<uint16_t>(
+                    static_cast<uint16_t>(src_row[2 * d]) |
+                    (static_cast<uint16_t>(src_row[2 * d + 1]) << 8));
+                dst_row[d] = static_cast<double>(bf16_to_f32(bits));
             }
         } else {
             model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
@@ -1607,9 +1626,9 @@ int main() {
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q4_1));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::fp8_e4m3));
-        static_assert(!q4k::supports_ple_uva_storage(weights::Storage::bf16));
-        for (weights::Storage st :
-             {weights::Storage::iq4_nl, weights::Storage::q4_1, weights::Storage::q8_0}) {
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::bf16));
+        for (weights::Storage st : {weights::Storage::iq4_nl, weights::Storage::q4_1,
+                                    weights::Storage::q8_0, weights::Storage::bf16}) {
             for (int hd : {128, 64}) {
                 for (int m : {1, 8}) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);

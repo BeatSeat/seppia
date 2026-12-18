@@ -1210,7 +1210,9 @@ dequant_ple_f32_kernel(const float* __restrict__ src, int elems, __nv_bfloat16* 
 template <weights::Storage k_fmt>
 __device__ __forceinline__ constexpr int ple_block_bytes() {
     static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1 ||
-                  k_fmt == weights::Storage::q8_0 || k_fmt == weights::Storage::fp8_e4m3);
+                  k_fmt == weights::Storage::q8_0 || k_fmt == weights::Storage::fp8_e4m3 ||
+                  k_fmt == weights::Storage::bf16);
+    if constexpr (k_fmt == weights::Storage::bf16) return 64;
     if constexpr (k_fmt == weights::Storage::fp8_e4m3) return 32;
     if constexpr (k_fmt == weights::Storage::q8_0) return 34;
     if constexpr (k_fmt == weights::Storage::q4_1) return 20;
@@ -1223,6 +1225,9 @@ __device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int
     if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
         const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
         return __float2bfloat16_rn(v.x * fp8_scale);
+    } else if constexpr (k_fmt == weights::Storage::bf16) {
+        (void)fp8_scale;
+        return __ushort_as_bfloat16(kernels::load_u16_unaligned(bp + off * 2));
     } else {
         (void)fp8_scale;
         const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
@@ -2149,6 +2154,11 @@ void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
             SEPPIA_CHECK(std::isfinite(params.fp8_scale) && params.fp8_scale > 0.0f,
                          "qwen4::ple_uva_gather_dequant: invalid fp8_scale");
             launch_ple_uva_gather_dequant<weights::Storage::fp8_e4m3>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
+                stream);
+            break;
+        case weights::Storage::bf16:
+            launch_ple_uva_gather_dequant<weights::Storage::bf16>(
                 table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
                 stream);
             break;
