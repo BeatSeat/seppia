@@ -81,19 +81,20 @@ cmake --preset sm89 && cmake --build --preset sm89 -j   # presets: sm86 (3090), 
 
 ### 2. Native ModelOpt NVFP4 (RTX 5090 / Blackwell) & Official FP8
 
-`seppia` natively loads ModelOpt [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) with Blackwell `sm_120a` W4A4 block-scaled Tensor Core prefill + decode and official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) Safetensors directories with block-128 `fp8_block` MoE experts and zero-VRAM FP8 UVA host-mapped PLE tables:
+`seppia` natively loads ModelOpt [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) / [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) with Blackwell `sm_120a` W4A4 block-scaled Tensor Core prefill + decode and official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) Safetensors directories with block-128 `fp8_block` MoE experts and zero-VRAM FP8 UVA host-mapped PLE tables. `MODEL` resolves literal paths, `$SEPPIA_MODELS/<name>` (`~/.seppia/models`, `~/.cache/seppia/models`), or HuggingFace cache repo IDs (`org/repo`, `org/repo@rev`):
 
 ```bash
-# Blackwell RTX 5090 / RTX PRO 6000: Native NVFP4 + DFlash2 + lossless BF16 KV (986.8 tok/s Solo 2M, 24.7 GiB VRAM)
-hf download Integral-Inference/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
+# Blackwell RTX 5090 / RTX PRO 6000: Native NVFP4 + Hybrid DFlash2+Suffix + Scaled FP8 KV
+# (87.1% / 85.1% truetok quality, 1,129 tok/s C=4, 1,549 tok/s C=8, 29 ms Cache TTFT)
+hf download nvidia/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
-seppia serve ./Qwen4-35B-A3B-NVFP4 \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant dense=int8,kv=bf16 --ctx 140000 --thinking-answer-reserve 512 --port 8003
+seppia serve nvidia/Qwen4-35B-A3B-NVFP4 \
+  --drafter hybrid --drafter-path ./Qwen4-35B-A3B/DFlash2 \
+  --quant dense=fp8,kv=fp8 --ctx 140000 --port 8003
 
-# Official FP8 + Native MTP (zero extra download, 1,073.7 tok/s code on RTX PRO 6000)
-hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./Qwen4-35B-A3B-FP8
-seppia serve ./Qwen4-35B-A3B-FP8 \
+# Official FP8 + Native MTP (zero extra download; add dense=mxfp8 on Blackwell for 37.6K prefill)
+hf download Qwen/Qwen4-35B-A3B-FP8
+seppia serve Qwen/Qwen4-35B-A3B-FP8 \
   --drafter mtp --quant dense=fp8,kv=fp8 --port 8003
 ```
 
@@ -105,18 +106,18 @@ Pull `UD-IQ4_XS` (or higher-precision `UD-Q4_K_XL`) from [`unsloth/Qwen4-35B-A3B
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*" --local-dir ./Qwen4-35B-A3B/UD-IQ4_XS
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
 
-# Recommended 24 GiB serving: DFlash2 + FP8 KV + thinking guardrails
+# Recommended 24 GiB serving: Hybrid DFlash2+Suffix + Scaled INT8 KV (RTX 3090: 545 Solo, 651 C=4, 37 ms TTFT)
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=fp8 --embed-host --thinking-answer-reserve 512 --thinking-loop-guard on --port 8003
+  --drafter hybrid --drafter-path ./Qwen4-35B-A3B/DFlash2 \
+  --quant kv=int8 --embed-host --port 8003
 
 # Native MTP (zero extra download)
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter mtp --quant kv=fp8 --embed-host --port 8003
+  --drafter mtp --quant kv=int8 --embed-host --port 8003
 
 # Ultra-compact KV (SealKV 2-bit) for maximum context headroom on 24 GiB GPUs
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
+  --drafter hybrid --drafter-path ./Qwen4-35B-A3B/DFlash2 \
   --quant kv=seal2 --embed-host --port 8003
 ```
 
@@ -163,76 +164,96 @@ Choose KV precision per workload with `--quant kv=<fmt>` — from lossless `bf16
 
 ## Benchmarks
 
-Verified clean-room snapshot for **`seppia v0.7.0` (`9ab6bfe`)** with CUDA Graphs on, `0` register spills across hot and cold kernels on CUDA `12.8` and `13.4` (`10,186` `sm_120`/`sm_120f` entries checked), `0.00 MiB` VRAM leak (`profile_mem.py --repeat 2`), and `vision=off`. Single-GPU throughput tables use [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3` at `temperature=0.0`; all throughput numbers are **tok/s** unless a unit is shown.
+Verified clean-room snapshot for **`seppia v0.8.0`** with CUDA Graphs + Mega-Graph on, `0` register spills across hot and cold kernels on CUDA `12.8` and `13.4` (`16,152` `sm_89` + `17,120` `sm_120`/`sm_120a` entries checked), `0.00 MiB` VRAM leak (`profile_mem.py --repeat 2`), `0` swap, and `0` `[seppia:perf:warn]`. Single-GPU throughput tables use [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3` at `temperature=0.0`; all throughput numbers are **tok/s** unless a unit is shown.
 
-### Official `truetok.dev` Deep `2M` Evaluation — RTX 5090 & RTX 3090
+### Official `truetok.dev` Evaluations — RTX 5090 & RTX 3090
 
-Full-suite sealed `truetok.dev` Deep `2M` evaluations (`720/720` Everyday tasks, `1,355k–1,366k` total tokens, `0` swap, verified via `truetok verify`) on **RTX 5090** (`NVFP4`, `dense=int8,kv=bf16`) and **RTX 3090** (`UD-IQ4_XS`, `kv=int8`, `--embed-host`). `seppia v0.7.0` is **#1** in Solo Decode, Cache TTFT, C=8 Concurrent, Run Time (full-token runs), and Efficiency on RTX 5090, and **#1** in Solo Decode, Cold Prefill, Cache TTFT, and C=8 Concurrent on RTX 3090.
+Sealed `truetok.dev` evaluations (verified via `truetok verify`, `0` loops, `0` swap, `100%` 128K RULER) on **RTX 5090** (`NVFP4`, `dense=fp8,kv=fp8`, `DFlash2+Suffix`, `ctx=140K`) and **RTX 3090** (`UD-IQ4_XS`, `kv=int8`, `DFlash2+Suffix`, `ctx=140K`):
+- **Std `385K` (`truetok --tier core`):** **`#1` Quality on BOTH GPUs** — **RTX 5090 `87.1%`** (`+5.1%` ahead of #2, `#1` HE+ `1,316`, `#1` Prefill `35,607`, `#1` Cache TTFT `29.6 ms`, `#1` C=8 `1,489`, `#1` Efficiency `2.54 tok/s/W`, sole Pareto dot on `Everyday × Efficiency`) and **RTX 3090 `83.8%`** (`#1` Solo `531.5`, `#1` Prefill `8,545`, `#1` Cache TTFT `37.8 ms`, `#1` C=8 `857`, `#1` Efficiency `1.61 tok/s/W`).
+- **Deep `2M` (`truetok --tier full`, 1,900 tasks):** On **RTX 5090**, **`#1` NVFP4 Quality (`85.1%`)**, `#1` SWE (`90%`), `#1` BFCL (`90%`), `#1` HE+ (`1,235`), `#1` C=4 (`1,129`), `#1` C=8 (`1,549`), `#1` Cache TTFT (`29.2 ms`). On **RTX 3090**, **`#1` on every speed & efficiency axis** — Solo (`544.7`), HE+ (`763.9`, `90.9%` pass), Reasoning (`617.0`), Cold Prefill (`8,781`), Cache TTFT (`36.9 ms`), C=4 (`651.3`), C=8 (`809.0`), Run Time (`66m 35s`), and Efficiency (`1.59 tok/s/W`).
 
 #### RTX 5090 Deep `2M` — `sm_120a`, 32 GiB, `Qwen4-35B-A3B`
 
 | Engine | Quant | KV | Quality | Solo tok/s | HE+ tok/s | Reasoning tok/s | Cold Prefill tok/s | Cache TTFT ms | C=4 tok/s | C=8 tok/s | Run Time | Peak VRAM GiB | tok/s/W |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`seppia` `v0.7.0`** | `NVFP4` | `bf16` | 80.5% | **986.8** | **1,364.3** | **1,127.7** | 29,109 | **29.5** | 600.3 | **687.9** | **32m 38s** | 24.7 | **2.50** |
-| `qwen4_fast` `v0.4.2` | `MXFP6-NVFP4` | `fp8` | 80.5% | 912.0 | 1,191.7 | 1,077.4 | 18,878 | 197.1 | 606.7 | FAIL | 34m 01s | 28.2 | 2.32 |
-| `Basalt` `v0.7.3` | `NVFP4` | `int8` | 81.9% | 834.6 | 1,055.6 | 962.2 | **30,552** | 44.7 | **1,062.2** | FAIL | 37m 51s | 28.8 | 2.13 |
-| `qwengine` `v2026.12` | `NVFP4` | `k8v8` | 78.8% | 844.1 | 1,020.4 | 974.6 | 24,804 | 232.0 | 540.6 | FAIL | 40m 04s | **23.8** | 2.12 |
-| `QEngine` `v2.3.0` | `KF4-DenseINT8` | `q8_0` | **83.3%** | 584.5 | 810.4 | 661.3 | 17,915 | 490.0 | 911.0 | FAIL | 49m 37s | 25.8 | 1.70 |
-| `Strata` `v0.2.30` | `Balanced-v3` | `int8` | 82.5% | 289.3 | 328.9 | 316.2 | 1,508 | 12,800.0 | 239.4 | FAIL | 93m 02s | 30.4 | 0.72 |
+| **`seppia` `v0.8.0`** | `NVFP4` | `fp8` | 85.1% | 854.0 | **1,235.0** | 945.5 | 35,332 | **29.2** | **1,129.2** | **1,548.7** | 44m 55s | 29.0 | 2.36 |
+| `QEngine` `v2.4.0` | `KF4-DenseINT8` | `q8_0` | **85.7%** | 832.0 | 1,056.2 | 994.1 | 22,078 | 364.2 | 982.2 | — | 53m 47s | 26.9 | **2.99** |
+| `Basalt` `v0.7.3` | `NVFP4` | `int8` | 83.8% | 861.0 | 1,069.8 | 988.0 | **36,426** | 53.0 | 1,116.5 | — | 42m 30s | 28.8 | 2.26 |
+| `Quasar` | `NVFP4` | `nvfp4` | 83.0% | 833.3 | 1,037.1 | 977.3 | 30,982 | 220.1 | 576.2 | — | 50m 17s | 28.2 | 2.07 |
+| `Perence` `v24` | `NVFP4` | `fp8` | 82.2% | 688.8 | 967.5 | 837.3 | 20,381 | 7,710.3 | 881.8 | — | 45m 52s | 29.9 | 1.72 |
+| `qwen4_fast` `v0.4.2` | `MXFP6-NVFP4` | `fp8` | 81.4% | **887.4** | 1,120.6 | 1,038.6 | 20,277 | 190.0 | 588.3 | — | **39m 58s** | 28.2 | 2.51 |
+| `qwengine` `v2026.12` | `NVFP4` | `k8v8` | 80.7% | 876.6 | 1,112.9 | **1,072.3** | 15,083 | 212.2 | 424.7 | — | 44m 39s | **23.8** | 1.98 |
+| `vLLM` `0.36.0rc1` | `NVFP4` | `fp8` | 80.3% | 379.9 | 417.3 | 405.9 | 19,685 | 86.0 | 783.0 | — | 85m 45s | 30.6 | 1.00 |
+| `Strata` `v0.2.33` | `UD-Q4_K_XL` | `int8` | 79.3% | 572.8 | 707.6 | 638.0 | 13,197 | 81.6 | 407.3 | — | 56m 23s | 29.9 | 1.32 |
 
 #### RTX 3090 Deep `2M` — `sm_86`, 24 GiB, `Qwen4-35B-A3B`
 
 | Engine | Quant | KV | Quality | Solo tok/s | HE+ tok/s | Reasoning tok/s | Cold Prefill tok/s | Cache TTFT ms | C=4 tok/s | C=8 tok/s | Run Time | Peak VRAM GiB | tok/s/W |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`seppia` `v0.7.0`** | `UD-IQ4_XS` | `int8` | 82.4% | **537.5** | **740.8** | **618.8** | **9,030** | **45.5** | 344.3 | **350.2** | **59m 12s** | 21.3 | 1.59 |
-| `qwen4_fast` `v0.4.2` | `UD-IQ4_XS` | `int8` | 82.5% | 510.2 | 709.7 | 569.9 | 4,895 | 238.5 | 306.9 | FAIL | 64m 19s | 21.7 | **1.60** |
-| `QEngine` `v2.3.0` | `KF4-DenseINT8` | `int8` | **83.2%** | 358.0 | 485.7 | 355.4 | 8,534 | 315.9 | 598.5 | FAIL | 76m 01s | 23.4 | 1.04 |
-| `HyperQwen` `v2026.12` | `INT4-Marlin` | `fp8-host` | 79.6% | 397.6 | 479.2 | 437.4 | 6,212 | 13,311.8 | **623.5** | FAIL | 76m 19s | 23.0 | 1.15 |
-| `tqLLM` `v3.2.0` | `UD-IQ4_XS` | `q8_0` | 80.9% | 326.4 | 501.2 | 349.7 | 4,323 | 123.6 | 290.9 | FAIL | 52m 18s | 23.2 | 1.00 |
-| `ExLlamaV3` `v1.7.4` | `EXL3-3.65bpw` | `q8` | 79.5% | 235.3 | 272.3 | 257.0 | 4,361 | 231.6 | 268.6 | FAIL | 125m 25s | **20.0** | 0.68 |
-| `Strata` `v0.2.30` | `Balanced-v3` | `int8` | 81.8% | 130.7 | 150.5 | 145.9 | 731 | 108,424.3 | 116.8 | FAIL | 212m 02s | 23.3 | 0.40 |
+| **`seppia` `v0.8.0`** | `UD-IQ4_XS` | `int8` | 81.4% | **544.7** | **763.9** | **617.0** | **8,781** | **36.9** | **651.3** | **809.0** | **66m 35s** | 23.1 | **1.59** |
+| `qwen4_fast` `v0.4.2` | `UD-IQ4_XS` | `int8` | **85.4%** | 528.5 | 726.2 | 588.0 | 4,988 | 236.6 | 321.0 | — | 72m 04s | 21.7 | 1.49 |
+| `QEngine` `v2.4.0` | `KF4-DenseINT8` | `int8` | 85.1% | 455.5 | 616.1 | 575.3 | 8,089 | 295.0 | 590.2 | — | 73m 52s | 23.5 | 1.29 |
+| `Strata` `v0.2.33` | `UD-IQ4_XS` | `int8` | 83.6% | 345.3 | 450.5 | 395.2 | 5,480 | 129.0 | 206.6 | — | 94m 48s | 20.7 | 0.99 |
+| `ExLlamaV3` `v1.7.4` | `EXL3-3.65bpw` | `q8` | 83.3% | 196.9 | 223.4 | 213.1 | 4,068 | 312.7 | 218.4 | — | 164m 13s | **20.0** | 0.56 |
+| `HyperQwen` `v2026.12` | `INT4-Marlin` | `fp8-host` | 81.0% | 401.3 | 482.6 | 440.6 | 6,087 | 13,559.0 | 625.2 | — | 87m 23s | 23.1 | 1.13 |
+| `buun-llama` `kfc` | `EXL3-3.25bpw` | `vbr` | 81.0% | 168.7 | 211.7 | 189.1 | 1,538 | 12,555.4 | 78.8 | — | 226m 09s | 21.3 | 0.53 |
 
-*Note: `tqLLM` completed `1,137k` tokens on 3090 2M vs `1,355k` for `seppia` and `qwen4_fast`. All `seppia` runs use full `1,355k–1,366k` tokens and `0.0 MiB` swap.*
+*`truetok` `v2` defines `Quality` as the equal-weighted average of the 5 suites (`SWE`, `HE+`, `BFCL v3`, `Reasoning`, `Everyday`) and `Solo` as the average of the 4 streaming decode suites (`HE+`, `Reasoning`, `Everyday`, `RULER`). On RTX 5090 and RTX 3090 `2M`, `seppia` is the only engine completing the `C=8` concurrency sweep (`1,548.7` / `809.0 tok/s`).*
 
 ### Qwen4-35B-A3B on RTX PRO 6000 Blackwell
 
-Measured on one **RTX PRO 6000 Blackwell** (`sm_120`, `96 GiB`) in **`v0.7.0` (`9ab6bfe`)** comparing ModelOpt `NVFP4`, Official Hugging Face `Qwen/Qwen4-35B-A3B-FP8`, and Unsloth GGUF `UD-IQ4_XS` (`DFlash2` drafter):
+Measured on one **RTX PRO 6000 Blackwell** (`sm_120a`, `96 GiB`, CUDA `13.4`) in **`v0.8.0`** comparing ModelOpt `NVFP4` and Official Hugging Face `Qwen/Qwen4-35B-A3B-FP8`:
 
-#### Decode Throughput — RTX PRO 6000 Blackwell
+#### Cold Prefill & Scaled FP8 / MXFP8 Dense Precision — RTX PRO 6000 Blackwell
 
-| Checkpoint | Dense | KV | `DFlash2` MT-Bench tok/s | `DFlash2` Math tok/s | `DFlash2` Code tok/s | Code TTFT ms |
-|---|---|---|---:|---:|---:|---:|
-| **`NVFP4`** | `int8` | `bf16` | **601.8** | 1,078.9 | **1,382.4** | **18.4** |
-| **`NVFP4`** | `int8` | `seal2` | 559.9 | **1,089.1** | 1,352.8 | **18.4** |
-| Official `FP8` | `int8` | `seal2` | 468.3 | 818.7 | 1,154.7 | 23.9 |
-| `UD-IQ4_XS` | native | `int8` | 561.5 | 1,028.6 | 1,101.8 | 21.8 |
-
-#### Cold Prefill and 224K Long-Context — RTX PRO 6000 Blackwell
-
-| Checkpoint | Dense | KV | 16K Prefill tok/s | 32K Prefill tok/s | 224K Prefill tok/s | 224K Decode tok/s | 224K Peak VRAM GiB |
+| Checkpoint | Dense | KV | 8K Prefill tok/s | 32K Prefill tok/s | 64K Prefill tok/s | 131K Prefill tok/s | 131K Warm TTFT ms |
 |---|---|---|---:|---:|---:|---:|---:|
-| Official FP8 | `fp8` | `fp8` | **33,320.8** | **33,161.6** | **30,389.4** | 282.0 | 36.77 |
-| Official FP8 | `bf16` | `fp8` | 29,789.0 | — | 27,574.9 | — | — |
-| `UD-Q4_K_XL` | native | `fp8` | 30,520.7 | — | 27,083.1 | — | — |
-| `UD-IQ4_XS` | native | `fp8` | 31,880.7 | — | 28,897.2 | **308.8** | **22.20** |
+| **`NVFP4`** | **`mxfp8`** | `fp8` | **39,116** | **38,745** | **37,946** | **36,242** | 30.4 |
+| **`NVFP4`** | `fp8` | `fp8` | 37,934 | 37,711 | 36,771 | 35,237 | **29.9** |
+| Official `FP8` | **`mxfp8`** | `fp8` | 37,583 | 36,649 | 35,551 | 34,047 | 38.5 |
+| Official `FP8` | `fp8` | `fp8` | 36,517 | 35,580 | 34,564 | 33,151 | 35.6 |
+
+*`--quant dense=mxfp8` uses native `sm_120` cuBLASLt `VEC32_UE8M0` block-scaled FP8 prefill (`+2.7%–3.2%` faster prefill and `5.6x` lower mean KL vs BF16: `0.0138` vs `0.0767`) while keeping `lm_head` in `fp8`.*
+
+#### Multi-User Serving Concurrency (`DFlash2`, `kv=int8`) — RTX PRO 6000 Blackwell
+
+| Checkpoint | `C=1` tok/s | `C=4` tok/s | `C=8` tok/s | `C=64` tok/s |
+|---|---:|---:|---:|---:|
+| **`NVFP4`** | **531.8** | **1,056.8** | **1,395.5** | **2,911.8** |
+| Official `FP8` | 494.7 | — | 1,128.2 | 2,428.0 |
 
 ### Qwen4-35B-A3B on 24 GiB GPUs — RTX 4090 and RTX 3090
 
-Measured in **`v0.7.0` (`9ab6bfe`)** with `kv=int8` and `--embed-host` (`350 W` on RTX 3090). On RTX 4090, `UD-IQ4_XS` hits **`1,031.9 tok/s`** HumanEval code (`831.6 tok/s` math, `557.1 tok/s` across 35 short+code prompts, `25.0 ms` median TTFT, `19.92 GiB` VRAM), **`21,305 tok/s`** 16K prefill, and **`17,760 tok/s`** 224K prefill.
+Measured in **`v0.8.0`** via [`benchmark/bench.py`](benchmark/bench.py) (`llm-serving-bench v3.3`, `temperature=0.0`, `UD-IQ4_XS`, `--embed-host`, `vision=off`; full JSONs in [`benchmark/metrics.json`](benchmark/metrics.json)).
 
-#### RTX 4090 — `sm_89`, 24 GiB
+<p align="center">
+  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B UD-IQ4_XS RTX 4090 Decode and Cold Prefill Benchmark (seppia v0.8.0)" width="100%">
+</p>
 
-| Checkpoint | KV | `DFlash2` Short+Code tok/s | `DFlash2` Math tok/s | `DFlash2` Code tok/s | 16K Prefill tok/s | 224K Prefill tok/s | 224K Decode tok/s |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `UD-IQ4_XS` | `int8` | **557.1** | **831.6** | **1,031.9** | **21,305** | **17,760** | **233.2** |
-| `UD-Q4_K_XL` | `fp8` | 496.3 | — | 731.6 | — | — | — |
+#### RTX 4090 — `sm_89`, 24 GiB (`UD-IQ4_XS`)
 
-#### RTX 3090 — `sm_86`, 350 W, 24 GiB, `--embed-host`
+| Mode | KV | Ctx | All Short+Code | Math | Code (HE) | Agent | 16K Prefill | 224K Prefill | 224K Decode |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Hybrid DFlash2+Suffix`** | `int8` | 262K | **579.4** | 793.3 | **1,108.4** | 443.8 | 19,342 | 17,231 | 461.6 |
+| **`Hybrid DFlash2+Suffix`** | `seal2` | 512K | 564.0 | **835.0** | 904.8 | **483.3** | 18,817 | 16,025 | **470.5** |
+| **Native `MTP`** | `int8` | 262K | 468.6 | 559.7 | 823.4 | 411.8 | 19,538 | 17,360 | 416.1 |
+| **Plain** | `int8` | 262K | 253.7 | 256.5 | 257.1 | 240.4 | **19,723** | **17,752** | 229.2 |
+| `Strata 0.1.75.1` `MTP` | `int8` | 262K | 313.6 | 331.0 | 429.1 | 285.0 | 8,850 | 8,448 | 233.4 |
 
-| Checkpoint | KV | Plain Short tok/s | `DFlash2` Short tok/s | `DFlash2` Code tok/s |
-|---|---|---:|---:|---:|
-| `UD-IQ4_XS` | `fp8` | **211.7** | **391.5** | **698.4** |
-| `UD-Q4_K_XL` | `fp8` | 190.1 | 355.7 | 608.7 |
+<p align="center">
+  <img src="docs/assets/fig_qwen4_3090_competitors.png" alt="Qwen4-35B-A3B UD-IQ4_XS RTX 3090 Decode and Cold Prefill Benchmark (seppia v0.8.0)" width="100%">
+</p>
+
+#### RTX 3090 — `sm_86`, 350 W, 24 GiB (`UD-IQ4_XS`)
+
+| Mode | KV | Ctx | All Short+Code | Math | Code (HE) | Agent | 16K Prefill | 224K Prefill | 224K Decode |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Hybrid DFlash2+Suffix`** | `int8` | 262K | **455.5** | **659.8** | **790.5** | **350.2** | **9,395** | **8,080** | **386.0** |
+| **`Hybrid DFlash2+Suffix`** | `seal2` | 512K | 436.0 | 639.5 | 719.8 | 347.8 | 8,904 | 7,362 | 328.9 |
+| **Native `MTP`** | `int8` | 262K | 361.9 | 418.5 | 635.0 | 317.0 | 8,984 | 7,789 | 273.0 |
+| **Plain** | `int8` | 262K | 207.1 | 209.1 | 209.5 | 198.4 | 9,132 | 7,879 | 189.0 |
+| `Strata 0.1.76` `MTP` | `int8` | 262K | 231.0 | 239.0 | 302.8 | 222.0 | 4,985 | 4,274 | 182.0 |
+| `llama.cpp b12977` Plain | `q8_0` | 262K | 101.8 | 114.7 | 88.2 | 76.1 | 3,290 | 2,716 | 36.4 |
 
 #### 12 GiB and 16 GiB Low-VRAM Support
 
@@ -256,7 +277,7 @@ seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gg
 
 ### Inkling-2-Mini — `NVFP4 + MXFP8`, `kv=seal2`, `dense=int8`, `ctx=262K`
 
-Measured in-process via `seppia bench` (`v0.7.0` RTX 4090 refresh: Plain **`207.9 tok/s`**, Spec **`337.3 tok/s`**).
+Measured in-process via `seppia bench` (RTX 4090: Plain **`207.9 tok/s`**, `DFlash2` **`337.3 tok/s`**).
 
 | GPU | Mode | All Short tok/s | MT-Bench tok/s | Code tok/s | Math tok/s | 4K Prefill tok/s | 4K Decode tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|
