@@ -101,6 +101,14 @@ HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
 PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
 PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
+DSMEM_STORE_RE = re.compile(r"\bst\.(?:async\.)?shared::cluster\b")
+CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
+SPLITK_RELAXED_DONE_RE = re.compile(
+    r"\batomicAdd\s*\(\s*[^,;\n)]*\b(?:done|split_done|done_ctas)\b"
+)
+TOK_ID_LOAD_RE = re.compile(
+    r"\b(tok\w*)\s*=\s*[^;\n]*(?:\btokens\b|\btoken_ids\b|\bdev_tokens\b|\bids\b)"
+)
 LOCAL_KERNEL_ALIAS_RE = re.compile(
     r"\b(?:constexpr\s+)?(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_][\w:]*)"
 )
@@ -190,6 +198,8 @@ class CudaFunc(NamedTuple):
     name: str
     start_line: int
     end_line: int
+    body_start: int
+    body_end: int
     direct_wait: bool
     callees: frozenset[str]
 
@@ -291,7 +301,9 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
         body_mk = masked[body_start:body_end]
         direct_wait = bool(PDL_WAIT_RE.search(body_cf))
         callees = frozenset(cm.group(1) for cm in CALL_IDENT_RE.finditer(body_mk) if cm.group(1) not in CUDA_SIG_SKIP)
-        funcs.append(CudaFunc(kind, func_name, start_line, end_line, direct_wait, callees))
+        funcs.append(
+            CudaFunc(kind, func_name, start_line, end_line, body_start, body_end, direct_wait, callees)
+        )
         cursor = body_end
     return funcs
 
@@ -672,6 +684,86 @@ def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> 
     return False
 
 
+def find_cuda_kernel_hazards(
+    rel: str,
+    funcs: list[CudaFunc],
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Detect cluster relaxed barriers after DSMEM stores, relaxed split-K done atomics, and unguarded token gathers."""
+    findings: list[Finding] = []
+    for fn in funcs:
+        body_cf = comment_free[fn.body_start : fn.body_end]
+        body_mk = masked[fn.body_start : fn.body_end]
+
+        if store_m := DSMEM_STORE_RE.search(body_cf):
+            for rel_m in CLUSTER_ARRIVE_RELAXED_RE.finditer(body_cf):
+                if rel_m.start() <= store_m.start():
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + rel_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cluster-relaxed-after-dsmem",
+                        f"barrier.cluster.arrive.relaxed after st.shared::cluster in {fn.name}(); "
+                        "use barrier.cluster.arrive.release.aligned",
+                    )
+                )
+
+        for atom_m in SPLITK_RELAXED_DONE_RE.finditer(body_mk):
+            ln = masked.count("\n", 0, fn.body_start + atom_m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "splitk-relaxed-done",
+                    f"relaxed atomicAdd on completion counter in {fn.name}(); "
+                    "use atom_add_acq_rel_gpu / splitk_arrive_last_u32 + __ldcg",
+                )
+            )
+
+        if fn.kind != "__global__":
+            continue
+        seen_tok_vars: set[str] = set()
+        for tok_m in TOK_ID_LOAD_RE.finditer(body_mk):
+            tok_var = tok_m.group(1)
+            if tok_var in seen_tok_vars:
+                continue
+            seen_tok_vars.add(tok_var)
+            gather_re = re.compile(
+                rf"(?:\b(?:table|embed|emb)\w*\s*\+[^;\n]*\b{re.escape(tok_var)}\b"
+                rf"|\b(?:load_row_scale|load_block)\s*\([^;\n]*\b{re.escape(tok_var)}\b)"
+            )
+            gather_m = gather_re.search(body_mk, tok_m.end())
+            if not gather_m:
+                continue
+            bounds_re = re.compile(
+                rf"(?:static_cast\s*<[^>]+>\s*\(\s*{re.escape(tok_var)}\s*\)|\b{re.escape(tok_var)}\b)"
+                rf"\s*(?:<|>=|<=|>)"
+            )
+            if bounds_re.search(body_mk[tok_m.end() : gather_m.start()]):
+                continue
+            ln = masked.count("\n", 0, fn.body_start + gather_m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unguarded-tok-gather",
+                    f"unguarded token ID '{tok_var}' gather into table/embed in {fn.name}(); "
+                    "bounds-check static_cast<uint64_t>(tok) < static_cast<uint64_t>(vocab_rows)",
+                )
+            )
+    return findings
+
+
 def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
     """Detect unchecked critical CUDA/cuBLASLt calls and literal null-stream cudaLaunchHostFunc()."""
     findings: list[Finding] = []
@@ -928,6 +1020,15 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
         )
 
         if path.suffix in {".cu", ".cuh"}:
+            findings.extend(
+                find_cuda_kernel_hazards(
+                    rel,
+                    funcs_by_file[rel],
+                    cf_by_file[rel],
+                    masked_by_file[rel],
+                    raw_lines_by_file[rel],
+                )
+            )
             findings.extend(
                 find_msvc_nested_lambda_captures(
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans

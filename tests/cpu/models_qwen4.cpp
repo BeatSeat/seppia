@@ -218,9 +218,9 @@ void test_memory_math_and_profiles() {
     const std::size_t kv_int8 = q4::kv_cache_bytes(kv::Format::int8, 4096, cfg);
     const std::size_t kv_seal2 = q4::kv_cache_bytes(kv::Format::seal2, 4096, cfg);
     SEPPIA_TEST_EQ(kv_bf16, std::size_t{10} * 4096 * 2 * 256 * 2 * 2);
-    SEPPIA_TEST_EQ(kv_fp8, kv_bf16 / 2);
+    SEPPIA_TEST_EQ(kv_fp8, std::size_t{10} * 4096 * 2 * (256 + 256 + 8));
     SEPPIA_TEST_EQ(kv_int8, std::size_t{10} * 4096 * 2 * (256 + 256 + 32));
-    SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8);
+    SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8 && kv_fp8 < kv_int8);
 
     for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
                            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
@@ -240,6 +240,12 @@ void test_memory_math_and_profiles() {
     const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
     SEPPIA_TEST_EQ(qsa_b, std::size_t{10} * (4 * 128 * sizeof(float) + 16384 * 128));
     SEPPIA_TEST_EQ(q4::qsa_pool_bytes_per_token(cfg), std::size_t{320});
+    const q4::KvLayerBytes fp8_page = q4::single_layer_kv_bytes(kv::Format::fp8, 16, cfg);
+    SEPPIA_TEST_EQ(fp8_page.k, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(fp8_page.v, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(fp8_page.aux, std::size_t{16} * 2 * 8);
+    SEPPIA_TEST_EQ(fp8_page.pool, std::size_t{4} * 128);
+    SEPPIA_TEST_EQ(std::size_t{10} * fp8_page.sum(), std::size_t{16} * (10400 + 320));
     const q4::KvLayerBytes i8_page = q4::single_layer_kv_bytes(kv::Format::int8, 16, cfg);
     SEPPIA_TEST_EQ(i8_page.k, std::size_t{16} * 2 * 256);
     SEPPIA_TEST_EQ(i8_page.v, std::size_t{16} * 2 * 256);
@@ -1243,6 +1249,59 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
 }
 
+void test_prefill_w8a8_policy() {
+    alignas(16) uint8_t dummy_data[64]{};
+    float dummy_scales[1]{1.0f};
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+    sm86.has_fp8 = false;
+    gpu::Facts sm89{};
+    sm89.cc_major = 8;
+    sm89.cc_minor = 9;
+    sm89.has_fp8 = true;
+    gpu::Facts sm75{};
+    sm75.cc_major = 7;
+    sm75.cc_minor = 5;
+    sm75.has_fp8 = false;
+
+    weights::Dense native_i8{};
+    native_i8.data = dummy_data;
+    native_i8.scales = dummy_scales;
+    native_i8.rows = 2048;
+    native_i8.cols = 2048;
+    native_i8.format = weights::DenseFormat::int8;
+    native_i8.layout = weights::DenseLayout::row_major;
+
+    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 128, sm86));
+    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 512, sm89));
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 127, sm86));
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 128, sm75));
+
+    weights::Dense bad_align = native_i8;
+    bad_align.data = dummy_data + 1;
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(bad_align, 256, sm86));
+    weights::Dense no_scales = native_i8;
+    no_scales.scales = nullptr;
+    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(no_scales, 256, sm86));
+
+    for (weights::DenseFormat fmt : {weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
+                                     weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                                     weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                                     weights::DenseFormat::exl3}) {
+        weights::Dense w{};
+        w.data = dummy_data;
+        w.scales = dummy_scales;
+        w.rows = 2048;
+        w.cols = 2048;
+        w.format = fmt;
+        w.layout = weights::DenseLayout::row_major;
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 128, sm86));
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm86));
+        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm89));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1261,5 +1320,6 @@ int main() {
         test_ct_nvfp4_and_storage_u8_guard();
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
+        test_prefill_w8a8_policy();
     });
 }

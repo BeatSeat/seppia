@@ -348,11 +348,19 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
 
     if (pending.solo_active && state_->num_gdn > 0 && pending.solo_commit.count > 0 &&
         state_->dev_gdn_commit_descs[bu] != nullptr && state_->dev_flush_tree_commit != nullptr) {
+        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+            cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
+            state_->flush_gdn_h2d_in_flight = false;
+        }
         if (state_->host_flush_tree_commit_pinned != nullptr) {
             *state_->host_flush_tree_commit_pinned = pending.solo_commit;
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_tree_commit,
                                        state_->host_flush_tree_commit_pinned,
                                        sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
+            if (state_->ev_flush_gdn_h2d_done) {
+                state_->ev_flush_gdn_h2d_done.record(s);
+                state_->flush_gdn_h2d_in_flight = true;
+            }
         } else {
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_tree_commit, &pending.solo_commit,
                                        sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
@@ -375,6 +383,10 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
                state_->dev_gdn_commit_descs[bu] != nullptr &&
                state_->dev_flush_gdn_slots != nullptr &&
                state_->dev_flush_gdn_accepted != nullptr) {
+        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+            cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
+            state_->flush_gdn_h2d_in_flight = false;
+        }
         const auto n_slots = static_cast<std::size_t>(pending.batch_bucket_slots);
         std::memcpy(state_->host_flush_gdn_slots_pinned, pending.batch_slots.data(),
                     n_slots * sizeof(kernels::SlotInput));
@@ -395,6 +407,10 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
                 state_->dev_flush_gdn_commits, state_->host_flush_gdn_commits_pinned,
                 n_slots * sizeof(kernels::SlotTreeCommit), cudaMemcpyHostToDevice, s));
             flush_commits_dev = state_->dev_flush_gdn_commits;
+        }
+        if (state_->ev_flush_gdn_h2d_done) {
+            state_->ev_flush_gdn_h2d_done.record(s);
+            state_->flush_gdn_h2d_in_flight = true;
         }
         const kernels::gdn::Shape shape =
             make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, pending.head_map,
@@ -516,6 +532,10 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
                 cuda::sync_stage(state_->prefill_tok_done[i]);
                 state_->prefill_tok_in_flight[i] = false;
             }
+        }
+        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+            cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
+            state_->flush_gdn_h2d_in_flight = false;
         }
         state_->prefill_tok_ring_slot = 0;
 
@@ -827,6 +847,7 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
                  "qwen4::sample_slot_logits: slot_id out of range");
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
+    wait_step_in_consumed();
     const float* logits_ptr =
         (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
             ? (state_->dev_batch_logits +

@@ -360,7 +360,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int rem_force =
             constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
-        const int rem_spec = (rem_force > 0) ? std::min(rem_gen, rem_force) : rem_gen;
+        const int rem_spec = (rem_force >= 0) ? std::min(rem_gen, rem_force) : rem_gen;
         const int round_pos = pos;
         const std::span<const int32_t> forced_view =
             constraint != nullptr ? constraint->pending_forced_tokens()
@@ -487,8 +487,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             continue;
         }
 
-        const bool constrain_round = (constraint != nullptr && constraint->is_active());
-        const bool may_activate = (constraint != nullptr && constraint->may_activate_mid_round());
+        constexpr int k_min_wide_draft_tokens = 15;
+        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+        const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
+            constraint, rem_gen, k_max_decode_m, k_min_wide_draft_tokens, k_cascade_bucket);
+        const bool constrain_round = pre_gate.constrain_round;
         const bool use_fast_greedy = !constrain_round && supports_fast_greedy;
         const bool use_fast_topk = !constrain_round && supports_fast_topk;
         const bool round_tree_ok = !constrain_round && supports_tree_verify;
@@ -496,14 +499,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
             use_fast_greedy || (use_fast_topk && sampler.params.top_k == k_graph_top_k);
         const WideVerifyPolicy wide_policy{
             .max_decode_m = k_max_decode_m,
-            .min_wide_draft_tokens = 15,
+            .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),
             .allow_sampled = use_fast_topk,
         };
         std::array<int32_t, k_max_step_rows> wide_draft{};
-        const bool can_wide = !constrain_round && !may_activate &&
-                              (use_fast_greedy || use_fast_topk) && !kv::is_sealed(state_->kv_fmt) &&
-                              max_wide_rows > k_max_decode_m;
+        const bool can_wide = pre_gate.allow_wide && (use_fast_greedy || use_fast_topk) &&
+                              !kv::is_sealed(state_->kv_fmt) && max_wide_rows > k_max_decode_m;
         const int wide_k =
             can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, rem_ctx, rem_spec,
                                         sampler.params.temperature, constraint)
@@ -511,14 +513,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool is_wide = (wide_k >= wide_policy.min_wide_draft_tokens);
         if (is_wide) {
             perf::state().record_wide_suffix(true);
-        } else if (!can_wide) {
-            const char* const wide_off = kv::is_sealed(state_->kv_fmt)
-                                             ? "sealed_kv"
-                                             : (max_wide_rows <= k_max_decode_m
-                                                    ? "row_cap"
-                                                    : ((constrain_round || may_activate)
-                                                           ? "constraint"
-                                                           : "sampling_head"));
+        } else if (!can_wide && rem_gen > wide_policy.min_wide_draft_tokens) {
+            const char* const wide_off =
+                kv::is_sealed(state_->kv_fmt)
+                    ? "sealed_kv"
+                    : (max_wide_rows <= k_max_decode_m
+                           ? "row_cap"
+                           : ((constrain_round || pre_gate.may_activate_wide) ? "constraint"
+                                                                              : "sampling_head"));
             perf::state().record_wide_suffix(false, wide_off, false);
         }
         bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
@@ -531,11 +533,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (is_tree && prop.tree_spec_5_dev != nullptr && have_prev_tree_meta) {
             tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
         }
-        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
         const bool want_cascade_probe =
-            is_tree && !may_activate && (use_fast_greedy || use_fast_topk) &&
+            is_tree && pre_gate.allow_cascade && (use_fast_greedy || use_fast_topk) &&
             !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= k_cascade_bucket &&
-            rem_ctx >= k_cascade_bucket && rem_spec >= k_cascade_bucket &&
+            rem_ctx >= k_cascade_bucket &&
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
             prev_tree_meta.depth7_prob >= 0.45f &&
@@ -602,9 +603,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
             }
         }
-        const bool use_mega = is_tree && !may_activate && can_mega_head && rem_spec >= tree_m;
+        const SoloConstraintGate mega_gate =
+            (tree_m == k_max_decode_m)
+                ? pre_gate
+                : eval_solo_constraint_gate(constraint, rem_gen, tree_m, k_min_wide_draft_tokens,
+                                            k_cascade_bucket);
+        const bool use_mega = is_tree && mega_gate.allow_mega && can_mega_head;
         if (is_tree && !use_mega) {
-            if (may_activate) {
+            if (mega_gate.may_activate_mega) {
                 perf::state().record_mega_graph(false, "constraint", false);
             } else if (!can_mega_head) {
                 perf::state().record_mega_graph(false, "non_mega_head", false);
@@ -724,7 +730,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                               : download_draft_tokens(prop, max_k, state_->host_draft_count_pinned,
                                                       state_->host_draft_tokens_pinned,
                                                       stream_.get());
-                if (constraint != nullptr && (constrain_round || may_activate) && k_draft > 0) {
+                const bool may_activate_linear =
+                    constraint != nullptr && constraint->may_activate_within(k_draft);
+                if (constraint != nullptr && (constrain_round || may_activate_linear) &&
+                    k_draft > 0) {
                     k_draft = clip_constrained_draft(
                         constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
                                                              static_cast<std::size_t>(k_draft)));

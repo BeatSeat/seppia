@@ -327,8 +327,8 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
     } else {
         SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr,
                      "gqa_prefill: null kv cache");
-        if (args.format == kv::Format::int8) {
-            SEPPIA_CHECK(args.aux_cache != nullptr, "gqa_prefill: null int8 aux cache");
+        if (args.format == kv::Format::fp8 || args.format == kv::Format::int8) {
+            SEPPIA_CHECK(args.aux_cache != nullptr, "gqa_prefill: null aux cache");
         }
     }
 

@@ -505,7 +505,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.section("engine options");
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
-              "                        dense={auto,native,bf16,fp8,int8,int4}\n"
+              "                        dense={auto,native,bf16,fp8,mxfp8,int8,int4}\n"
               "                        exl3-dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
               "                        drafter={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"

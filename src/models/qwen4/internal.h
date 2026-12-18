@@ -228,6 +228,20 @@ struct BatchStepSlots {
     const kernels::TreeSpec* slot_trees_dev = nullptr;
 };
 
+struct HcPrefillCache {
+    float* rs = nullptr;
+    void* xq = nullptr;
+    float* xs = nullptr;
+    float* inj[2] = {nullptr, nullptr};
+    __nv_bfloat16* xn_bf16 = nullptr;
+    int inj_slot = 0;
+    int m_pad = 0;
+    bool enabled = false;
+    bool valid = false;
+};
+static_assert(std::is_trivially_copyable_v<HcPrefillCache>);
+static_assert(!std::is_polymorphic_v<HcPrefillCache>);
+
 inline int eff_hc_count(const ModelConfig& m) noexcept {
     return m.hc_count > 0 ? m.hc_count : k_hc_count;
 }
@@ -357,6 +371,20 @@ inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, i
         if (w.scales == nullptr || w.zeros != nullptr) return std::nullopt;
         out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
         out.scales = static_cast<const float*>(w.scales) + static_cast<std::size_t>(row_off);
+        return out;
+    }
+    if (w.format == weights::DenseFormat::mxfp8 && w.scales != nullptr && (w.cols % 32) == 0) {
+        if (w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const uint8_t*>(w.scales) +
+                     static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        if (w.swizzled_scales != nullptr && (row_off % 128) == 0 && (out.rows % 128) == 0) {
+            const std::size_t k_sf_tiles = static_cast<std::size_t>(((w.cols / 32) + 3) / 4);
+            out.swizzled_scales = static_cast<const uint8_t*>(w.swizzled_scales) +
+                                  static_cast<std::size_t>(row_off / 128) * k_sf_tiles * 512u;
+        } else {
+            out.swizzled_scales = nullptr;
+        }
         return out;
     }
     if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && (w.cols % 32) == 0) {
@@ -654,6 +682,8 @@ struct State {
     cuda::Event draft_fork_event;
     cuda::Event draft_join_event;
     cuda::Event ev_in_consumed;
+    cuda::Event ev_flush_gdn_h2d_done;
+    bool flush_gdn_h2d_in_flight = false;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
 
@@ -832,14 +862,17 @@ class Qwen4Runtime final : public ModelRuntime {
     struct QuantAct {
         void* data = nullptr;
         const float* scales = nullptr;
+        const uint8_t* swizzled_scales = nullptr;
         std::size_t ws_bytes = 0;
         int rows = 0;
         int m_pad = 0;
         int cols = 0;
         bool is_fp8 = false;
+        bool is_mxfp8 = false;
         bool is_q8_small = false;
         bool has_sum = false;
         bool active = false;
+        bool source_valid = true;
         bool valid() const noexcept { return active; }
     };
 
@@ -906,17 +939,26 @@ class Qwen4Runtime final : public ModelRuntime {
                            draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
-                       const kernels_q4::HcWriteSpec* hc_write) const;
+                       const kernels_q4::HcWriteSpec* hc_write,
+                       const QuantAct* prefill_act = nullptr) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
+
+    HcPrefillCache init_hc_prefill_cache(nn::Ctx& c, int tokens) const;
+    void emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArgs ra,
+                              HcPrefillCache& hc_cache, const HcWeights* next_hc,
+                              bool need_next_inject, bool flip_inj_slot,
+                              float* explicit_inj_out = nullptr) const;
+    const HcWeights* next_layer_hc(int layer_idx, int end_layer) const noexcept;
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready) const;
+                                         bool& x_q8_ready,
+                                         HcPrefillCache* hc_cache = nullptr) const;
 
     struct DeferredStash {
         bool use_banks = false;
@@ -948,8 +990,9 @@ class Qwen4Runtime final : public ModelRuntime {
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             const float* cvec_dir = nullptr,
-                             bool mask_inactive_rows = false) const;
+                             const float* cvec_dir = nullptr, bool mask_inactive_rows = false,
+                             HcPrefillCache* hc_cache = nullptr,
+                             const HcWeights* next_hc = nullptr) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
@@ -958,7 +1001,9 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
                    const int32_t* block_table = nullptr,
                    std::span<const PrefillSlotSlice> prefill_slices = {},
-                   const BatchStepSlots* batch_slots = nullptr) const;
+                   const BatchStepSlots* batch_slots = nullptr,
+                   HcPrefillCache* hc_cache = nullptr,
+                   const HcWeights* next_hc = nullptr) const;
 
     void forward_step(nn::Ctx& c, const StepGraphKey& key,
                       const BatchRequest* batch_req = nullptr) const;
@@ -980,7 +1025,7 @@ class Qwen4Runtime final : public ModelRuntime {
     uint8_t current_step_flags(bool paged, bool sparse_qsa = false,
                                bool draft_ctx_proj = false) const noexcept;
     void set_l2_window_suspended(bool suspend) noexcept;
-    void sync_pending_draft_prompt() noexcept;
+    void sync_pending_draft_prompt() noexcept override;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};

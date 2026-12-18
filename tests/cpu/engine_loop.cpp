@@ -47,6 +47,10 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
+    void sync_pending_draft_prompt() noexcept override {
+        if (draft_prompt_pending) ++draft_prompt_joins;
+        draft_prompt_pending = false;
+    }
     std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
@@ -87,6 +91,10 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         slot_state_[static_cast<std::size_t>(di)] = slot_state_[static_cast<std::size_t>(si)];
         ++copy_slot_calls;
     }
+    int slot_pos(models::SlotRef ref) const {
+        const int idx = ref.kind == models::SlotKind::active ? ref.id : spec_.max_slots + ref.id;
+        return slot_state_[static_cast<std::size_t>(idx)].pos;
+    }
 
     struct RecordedPrefillItem {
         int32_t slot_id = -1;
@@ -99,6 +107,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     models::PrefillResult prefill(const models::PrefillRequest& req,
                                   draft::Drafter* drafter) override {
         ++prefill_calls;
+        draft_prompt_pending = false;
         if (on_prefill) on_prefill(req);
         if (prefill_delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(prefill_delay_ms));
@@ -111,6 +120,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 st.pos = req.start_pos + static_cast<int>(req.tokens.size());
                 if (drafter != nullptr) {
                     drafter->observe_slot(req.slot_id, req.start_pos, req.tokens, nullptr, nullptr);
+                    draft_prompt_pending = (req.slot_id == 0);
                 }
             }
         }
@@ -166,6 +176,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                                                 const models::SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/,
                                                 int /*bitmask_stride_words*/) override {
+        draft_prompt_pending = false;
         {
             std::lock_guard<std::mutex> lock(record_mu_);
             sampled_slots.push_back(slot_id);
@@ -180,6 +191,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
         ++batch_steps;
+        draft_prompt_pending = false;
         const int batch_rows =
             req.verify_bucket_rows > 0 ? req.verify_bucket_rows : req.bucket_slots;
         const int max_rows = std::max(spec_.max_slots, spec_.max_spec_verify_rows);
@@ -302,6 +314,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     bool has_vision_override = false;
+    bool draft_prompt_pending = false;
+    int draft_prompt_joins = 0;
     int32_t poison_tag = 0;
     int poison_at_pos = 0;
     int prefill_delay_ms = 0;
@@ -371,9 +385,10 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
             tags_[static_cast<std::size_t>(slot_id)] = tokens[0];
         }
     }
-    void propose_slots(draft::Source /*source*/, std::span<const draft::ProposeSlot> slots,
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens, Stream) override {
+        if (on_propose) on_propose(source);
         for (std::size_t i = 0; i < slots.size(); ++i) {
             const auto& ps = slots[i];
             const int32_t tag =
@@ -407,6 +422,7 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 
     draft::SlotCaps caps_override{32, 64, 3};
+    std::function<void(draft::Source)> on_propose;
     int init_slots_calls = 0;
     int last_neural_slots = 0;
     int last_suffix_slots = 0;
@@ -1012,9 +1028,9 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
                                  .mapped_kv_pages = 64,
                                  .checkpoint_slots = 2};
 
-    std::vector<int32_t> warm_pfx(32), turn_prompt(48);
+    std::vector<int32_t> warm_pfx(32), turn_prompt(64);
     for (int i = 0; i < 32; ++i) warm_pfx[static_cast<std::size_t>(i)] = 200 + i;
-    for (int i = 0; i < 48; ++i) turn_prompt[static_cast<std::size_t>(i)] = 500 + i;
+    for (int i = 0; i < 64; ++i) turn_prompt[static_cast<std::size_t>(i)] = 500 + i;
 
     auto make_ops = [](tier::Store& st, std::atomic<int>& snaps, std::atomic<int>& restores) {
         engine::LoopHostOps ops{};
@@ -1085,10 +1101,74 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         q_turn.push_back(777);
         const GenerateStats st =
             loop.generate(Prompt{.ids = q_turn, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
-        SEPPIA_TEST_EQ(st.reused_tokens, 48);
+        SEPPIA_TEST_EQ(st.reused_tokens, 64);
         SEPPIA_TEST_CHECK(st.reuse == ReuseMode::parked);
         SEPPIA_TEST_CHECK(st.reuse_location == tier::Location::disk);
     }
+}
+
+void test_loop_disk_park_slot_state_stands_at_parked_length() {
+    test::TempDir tmp("engine_loop_park_state");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x12345678ULL;
+    fp.kv_format = kv::Format::fp8;
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 64,
+                                 .checkpoint_slots = 2};
+    auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({4, 64, 64, 2, 0});
+
+    std::atomic<int> state_parks{0}, misplaced{0};
+    const auto note_state = [&](std::span<const int32_t> pids, std::optional<models::SlotRef> slot) {
+        if (!slot.has_value()) return;
+        ++state_parks;
+        if (runtime.slot_pos(*slot) != static_cast<int>(pids.size()) * spec.page_tokens) ++misplaced;
+    };
+    engine::LoopHostOps ops{};
+    ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                      std::optional<models::SlotRef> slot,
+                                      std::vector<std::byte>& out) {
+        note_state(pids, slot);
+        out.assign(pids.size() * 64u, std::byte{0x5A});
+        return !out.empty();
+    };
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef> slot, uint64_t prot, uint64_t& out_id) {
+        note_state(pids, slot);
+        std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5A});
+        const auto id = store->park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        std::vector<std::byte> blob(pids.size() * 64u);
+        return store->restore_bytes(id, blob);
+    };
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 64,
+                                 .min_park_tokens = 32,
+                                 .cache_isolation = tier::CacheIsolation::tenant};
+    engine::Loop loop(runtime, nullptr, store.get(), cfg, ops);
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> aligned_warm(32), off_page_prompt(530);
+    for (int i = 0; i < 32; ++i) aligned_warm[static_cast<std::size_t>(i)] = 900 + i;
+    for (int i = 0; i < 530; ++i) off_page_prompt[static_cast<std::size_t>(i)] = 100 + (i % 700);
+
+    SEPPIA_TEST_CHECK(loop.warm_prefix(aligned_warm, 11).parked);
+    SEPPIA_TEST_EQ(state_parks.load(), 1);
+    (void)loop.generate(Prompt{.ids = off_page_prompt, .tenant_ns = 12}, 2, Sampling{}, {}, sink);
+    (void)loop.force_park_to_disk();
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
+    SEPPIA_TEST_CHECK(state_parks.load() >= 2);
+    SEPPIA_TEST_EQ(misplaced.load(), 0);
 }
 
 void test_loop_min_checkpoint_gate() {
@@ -1585,6 +1665,63 @@ void test_batch_draft_overlap_cancel_safety() {
                               expected_tokens(80 + idx, 16, 64));
         }
     }
+}
+
+void test_batch_draft_waits_for_slot0_prompt_ingest() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.max_neural_spec_slots = 2;
+    spec.max_spec_verify_rows = 8;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({2, 256, 256, 0, 8});
+    FakeMultiSlotDrafter drafter;
+    drafter.caps_override = {2, 0, 0};
+    drafter.init_slots(2, 0, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    std::atomic<bool> slot0_prefilling{false};
+    std::atomic<bool> other_slot_decoding{false};
+    std::atomic<int> unjoined_drafts{0};
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        if (req.slot_id != 0) return;
+        slot0_prefilling.store(true);
+        if (!other_slot_decoding.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest&) { other_slot_decoding.store(true); };
+    drafter.on_propose = [&](draft::Source source) {
+        if (source == draft::Source::neural && runtime.draft_prompt_pending) ++unjoined_drafts;
+    };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 16;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    std::thread long_prompt([&] {
+        std::vector<int32_t> ids(1024);
+        for (std::size_t k = 0; k < ids.size(); ++k) ids[k] = 100 + static_cast<int32_t>(k % 700);
+        Prompt p{};
+        p.ids = ids;
+        (void)loop.generate(p, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    });
+    while (!slot0_prefilling.load()) std::this_thread::yield();
+
+    std::vector<int32_t> ids(16, 7);
+    Prompt p{};
+    p.ids = ids;
+    (void)loop.generate(p, 96, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    long_prompt.join();
+
+    SEPPIA_TEST_EQ(unjoined_drafts.load(), 0);
+    SEPPIA_TEST_CHECK(runtime.draft_prompt_joins > 0);
 }
 
 void test_packed_burst_prefill_scheduling() {
@@ -2420,10 +2557,12 @@ void test_loop_namespace_isolation_matrix() {
     constexpr uint64_t k_ns_alpha = 0x1111222233334444ULL;
     constexpr uint64_t k_ns_beta = 0x5555666677778888ULL;
 
-    std::vector<int32_t> base_prompt(48);
-    for (int i = 0; i < 48; ++i) base_prompt[static_cast<std::size_t>(i)] = 100 + i;
+    std::vector<int32_t> base_prompt(64);
+    for (int i = 0; i < 64; ++i) base_prompt[static_cast<std::size_t>(i)] = 100 + i;
     std::vector<int32_t> follow_prompt = base_prompt;
-    follow_prompt.push_back(999);
+    for (int i = 0; i < 16; ++i) follow_prompt.push_back(900 + i);
+    std::vector<int32_t> second_prompt = follow_prompt;
+    second_prompt.push_back(999);
     const auto sink = [](std::span<const int32_t>) { return true; };
 
     for (tier::CacheIsolation mode :
@@ -2480,18 +2619,18 @@ void test_loop_namespace_isolation_matrix() {
         SEPPIA_TEST_CHECK(s_g1.reuse == ReuseMode::none);
 
         const GenerateStats s_a2 = loop.generate(
-            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
+            Prompt{.ids = second_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
         const GenerateStats s_b2 = loop.generate(
-            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
+            Prompt{.ids = second_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
         const GenerateStats s_g2 = loop.generate(
-            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
+            Prompt{.ids = second_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
 
         if (expect_reuse) {
-            SEPPIA_TEST_CHECK(s_a2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_a2.reused_tokens >= 64);
             SEPPIA_TEST_CHECK(s_a2.reuse != ReuseMode::none);
-            SEPPIA_TEST_CHECK(s_b2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_b2.reused_tokens >= 64);
             SEPPIA_TEST_CHECK(s_b2.reuse != ReuseMode::none);
-            SEPPIA_TEST_CHECK(s_g2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_g2.reused_tokens >= 64);
             SEPPIA_TEST_CHECK(s_g2.reuse != ReuseMode::none);
         } else {
             SEPPIA_TEST_EQ(s_a2.reused_tokens, 0);
@@ -2518,9 +2657,11 @@ int main() {
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
         test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
+        test_loop_disk_park_slot_state_stands_at_parked_length();
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
         test_batch_draft_overlap_cancel_safety();
+        test_batch_draft_waits_for_slot0_prompt_ingest();
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();

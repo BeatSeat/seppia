@@ -125,35 +125,6 @@ bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_nam
     return has_exl3_module(bundle, stem) || model::detect_ct_nvfp4(bundle, stem).has_value();
 }
 
-void quantize_f32_to_mxfp8_host(const float* src, int rows, int cols, std::vector<uint8_t>& codes,
-                                std::vector<uint8_t>& scales) {
-    const int n_blks = cols / 32;
-    codes.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
-    scales.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_blks));
-    for (int r = 0; r < rows; ++r) {
-        const float* row = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
-        uint8_t* c_row = codes.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
-        uint8_t* s_row =
-            scales.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks);
-        for (int b = 0; b < n_blks; ++b) {
-            const float* blk = row + static_cast<std::size_t>(b) * 32u;
-            float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(blk[j]));
-            uint8_t e8m0 = 127u;
-            float inv = 1.0f;
-            if (amax > 0.0f) {
-                const int e = static_cast<int>(std::ceil(std::log2(amax / 448.0f)));
-                const int biased = std::clamp(e + 127, 1, 254);
-                e8m0 = static_cast<uint8_t>(biased);
-                inv = std::ldexp(1.0f, -(biased - 127));
-            }
-            s_row[b] = e8m0;
-            uint8_t* c_blk = c_row + static_cast<std::size_t>(b) * 32u;
-            for (int j = 0; j < 32; ++j) c_blk[j] = f32_to_fp8_e4m3(blk[j] * inv);
-        }
-    }
-}
-
 struct LoraMap {
     const checkpoint::Bundle* bundle = nullptr;
     bool is_gguf = false;
@@ -526,6 +497,7 @@ class Loader {
     }
 
     int mixed_gate_up_layers() const noexcept { return mixed_gate_up_layers_; }
+    weights::DenseFormat target_dense() const noexcept { return target_dense_; }
     std::size_t mixed_gate_up_bytes() const noexcept { return mixed_gate_up_bytes_; }
     int fp8_repack_count() const noexcept { return fp8_repack_count_; }
     std::size_t fp8_repack_bytes() const noexcept { return fp8_repack_bytes_; }
@@ -917,35 +889,11 @@ class Loader {
         for (const StackedPart& p : parts) total_rows += p.rows;
         SEPPIA_CHECK(total_rows > 0 && cols > 0, "qwen4 load: invalid stacked float dims");
         const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-        if (req == weights::DenseFormat::mxfp8 && total_rows >= 32 && (cols % 32) == 0) {
-            const std::size_t elems =
-                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
-            std::vector<float> all_f32(elems);
-            int r_off = 0;
-            for (const StackedPart& p : parts) {
-                const std::size_t part_elems =
-                    static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
-                const std::vector<float> vals = bundle_.read_f32(p.name);
-                SEPPIA_CHECK(vals.size() == part_elems,
-                             "qwen4 load: stacked mxfp8 numel mismatch for " + std::string(p.name));
-                std::memcpy(all_f32.data() + static_cast<std::size_t>(r_off) *
-                                                 static_cast<std::size_t>(cols),
-                            vals.data(), part_elems * sizeof(float));
-                r_off += p.rows;
-            }
-            std::vector<uint8_t> codes;
-            std::vector<uint8_t> scales;
-            quantize_f32_to_mxfp8_host(all_f32.data(), total_rows, cols, codes, scales);
-            void* q_dev = heap_.alloc(codes.size(), 256);
-            void* sc_dev = heap_.alloc(scales.size(), 256);
-            host_stage_.stage_bytes(q_dev, codes.data(), codes.size(), uploader_, stream_);
-            host_stage_.stage_bytes(sc_dev, scales.data(), scales.size(), uploader_, stream_);
-            return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0,
-                                  weights::DenseFormat::mxfp8};
-        }
+        const bool is_mxfp8 =
+            (req == weights::DenseFormat::mxfp8) && total_rows >= 32 && (cols % 32) == 0;
         const bool quantize =
-            (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
-            total_rows >= 32 && (cols % 16) == 0;
+            is_mxfp8 || ((req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
+                         total_rows >= 32 && (cols % 16) == 0);
         const std::size_t row_b = static_cast<std::size_t>(cols) * sizeof(uint16_t);
         const std::size_t elems =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
@@ -1010,9 +958,21 @@ class Loader {
         };
 
         void* q_dev = heap_.alloc(elems, 256);
-        void* sc_dev = heap_.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), 256);
+        const std::size_t sc_bytes =
+            is_mxfp8 ? (elems / 32u) : (static_cast<std::size_t>(total_rows) * sizeof(float));
+        void* sc_dev = heap_.alloc(sc_bytes, 256);
+        const bool want_swz = is_mxfp8 && total_rows >= 64 && (total_rows % 16) == 0 && cols >= 256;
+        void* sc_swz =
+            want_swz
+                ? heap_.alloc(kernels::dense::mxfp8_swizzled_scale_bytes(total_rows, cols), 256)
+                : nullptr;
         auto run_quant = [&](const void* stage_ptr) {
-            if (req == weights::DenseFormat::int8) {
+            if (is_mxfp8) {
+                kernels::dense::quantize_mxfp8_rows(stage_ptr, total_rows, total_rows, cols,
+                                                    static_cast<uint8_t*>(q_dev),
+                                                    static_cast<uint8_t*>(sc_dev),
+                                                    static_cast<uint8_t*>(sc_swz), stream_);
+            } else if (req == weights::DenseFormat::int8) {
                 kernels::dense::quantize_int8_rows(stage_ptr, total_rows, cols, q_dev,
                                                    static_cast<float*>(sc_dev), stream_);
             } else {
@@ -1036,7 +996,9 @@ class Loader {
             run_quant(temp_stage.data());
             cuda::sync_setup(stream_);
         }
-        return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0, req};
+        weights::Dense out{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0, req};
+        out.swizzled_scales = sc_swz;
+        return out;
     }
 
     void note_exl3_stacked_ba() noexcept { ++exl3_stacked_ba_; }
@@ -1280,13 +1242,28 @@ class Loader {
             lora_bytes_ += qs_b + ds_b;
         } else {
             const weights::DenseFormat req = force_fmt.value_or(target_dense_);
+            const bool is_mxfp8 =
+                (req == weights::DenseFormat::mxfp8) && rows >= 32 && (cols % 32) == 0;
             const bool quantize =
-                (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
-                rows >= 32 && (cols % 16) == 0;
+                is_mxfp8 || ((req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
+                             rows >= 32 && (cols % 16) == 0);
             if (quantize) {
                 void* q_dev = heap_.alloc(elems, 256);
-                void* sc_dev = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-                if (req == weights::DenseFormat::int8) {
+                const std::size_t sc_bytes =
+                    is_mxfp8 ? (elems / 32u)
+                             : (static_cast<std::size_t>(rows) * sizeof(float));
+                void* sc_dev = heap_.alloc(sc_bytes, 256);
+                const bool want_swz =
+                    is_mxfp8 && rows >= 64 && (rows % 16) == 0 && cols >= 256;
+                const std::size_t swz_bytes =
+                    want_swz ? kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols) : 0u;
+                void* sc_swz = want_swz ? heap_.alloc(swz_bytes, 256) : nullptr;
+                if (is_mxfp8) {
+                    kernels::dense::quantize_mxfp8_rows(wbf_ptr, rows, rows, cols,
+                                                        static_cast<uint8_t*>(q_dev),
+                                                        static_cast<uint8_t*>(sc_dev),
+                                                        static_cast<uint8_t*>(sc_swz), stream_);
+                } else if (req == weights::DenseFormat::int8) {
                     kernels::dense::quantize_int8_rows(wbf_ptr, rows, cols, q_dev,
                                                        static_cast<float*>(sc_dev), stream_);
                 } else {
@@ -1294,7 +1271,8 @@ class Loader {
                                                       static_cast<float*>(sc_dev), stream_);
                 }
                 out = weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
-                lora_bytes_ += elems + static_cast<std::size_t>(rows) * sizeof(float);
+                out.swizzled_scales = sc_swz;
+                lora_bytes_ += elems + sc_bytes + swz_bytes;
             } else {
                 void* d = heap_.alloc(wbf_bytes, 256);
                 CUDA_CHECK(cudaMemcpyAsync(d, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
@@ -2475,18 +2453,24 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
                   int hc_count, int hidden, int hc_lowrank, bool with_inject,
                   std::optional<weights::DenseFormat> force_fmt = std::nullopt,
                   bool allow_fp8_repack = true) {
+    const std::optional<weights::DenseFormat> eff_fmt =
+        force_fmt.has_value()
+            ? force_fmt
+            : (ld.target_dense() == weights::DenseFormat::mxfp8
+                   ? std::optional<weights::DenseFormat>(weights::DenseFormat::fp8)
+                   : std::nullopt);
     HcWeights hc{};
     const int hc_dim = hc_count * hidden;
     if (ld.is_gguf()) {
         const std::string p(gguf_prefix);
         hc.norm = ld.norm_f32(p + "_norm.weight", static_cast<std::size_t>(hc_dim), false);
-        hc.up = ld.dense(p + "_up.weight", hc_dim, hc_lowrank, force_fmt, true, true,
+        hc.up = ld.dense(p + "_up.weight", hc_dim, hc_lowrank, eff_fmt, true, true,
                          allow_fp8_repack);
         if (with_inject && ld.bundle().contains(p + "_down_inject.weight")) {
             hc.down_inject = ld.dense(p + "_down_inject.weight", hc_lowrank + hc_count, hc_dim,
-                                      force_fmt, true, true, allow_fp8_repack);
+                                      eff_fmt, true, true, allow_fp8_repack);
         } else {
-            hc.down = ld.dense(p + "_down.weight", hc_lowrank, hc_dim, force_fmt, true, true,
+            hc.down = ld.dense(p + "_down.weight", hc_lowrank, hc_dim, eff_fmt, true, true,
                                allow_fp8_repack);
             if (with_inject) {
                 hc.inject = ld.dense(p + "_inject.weight", hc_count, hc_dim,
@@ -2512,16 +2496,16 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
             hc.down_inject = ld.load_stacked_float(
                 {{p + "input_mix_weight_down.weight", hc_lowrank},
                  {p + "block_inject_weight.weight", hc_count}},
-                hc_dim, force_fmt);
+                hc_dim, eff_fmt);
         } else {
-            hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, force_fmt,
+            hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, eff_fmt,
                                true, true, allow_fp8_repack);
             if (with_inject) {
                 hc.inject = ld.dense(p + "block_inject_weight.weight", hc_count, hc_dim,
                                      weights::DenseFormat::bf16, true, true, false);
             }
         }
-        hc.up = ld.dense(p + "input_mix_weight_up.weight", hc_dim, hc_lowrank, force_fmt, true,
+        hc.up = ld.dense(p + "input_mix_weight_up.weight", hc_dim, hc_lowrank, eff_fmt, true,
                          true, allow_fp8_repack);
     }
     return hc;
@@ -2728,6 +2712,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     auto w = std::make_unique<Weights>();
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
+    if (dense_fmt == weights::DenseFormat::mxfp8 && !cfg.facts.has_block_scaled_mma) {
+        dense_fmt = cfg.facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::int8;
+    }
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
         dense_fmt = weights::DenseFormat::int8;
     }
@@ -2923,8 +2910,14 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
+    weights::DenseFormat head_fmt =
+        (cfg.policy.head == weights::DenseFormat::mxfp8) ? weights::DenseFormat::fp8
+                                                         : cfg.policy.head;
+    if (head_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
+        head_fmt = weights::DenseFormat::int8;
+    }
     w->lm_head =
-        ld.dense(head_name, vocab, hidden, cfg.policy.head, false, allow_head_s8tc, false);
+        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -2988,9 +2981,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
                 lw.qsa.k_norm = ld.norm_f32(gp + "attn_k_norm.weight", head_dim, false);
-                lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden);
-                lw.qsa.idx_k =
-                    ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden);
+                lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden,
+                                        weights::DenseFormat::bf16);
+                lw.qsa.idx_k = ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden,
+                                        weights::DenseFormat::bf16);
                 lw.qsa.idx_q_norm = ld.norm_f32(gp + "indexer.q_norm.weight", idx_hd, false);
                 lw.qsa.idx_k_norm = ld.norm_f32(gp + "indexer.k_norm.weight", idx_hd, false);
             } else {
@@ -3022,7 +3016,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.qsa.q_norm = ld.norm_f32(ap + "q_norm.weight", head_dim, true);
                 lw.qsa.k_norm = ld.norm_f32(ap + "k_norm.weight", head_dim, true);
                 lw.qsa.idx_qk = ld.dense(ap + "indexer.index_qk_proj.weight",
-                                         (idx_q_heads + idx_kv_heads) * idx_hd, hidden);
+                                         (idx_q_heads + idx_kv_heads) * idx_hd, hidden,
+                                         weights::DenseFormat::bf16);
                 lw.qsa.idx_q_norm = ld.norm_f32(ap + "indexer.q_layernorm.weight", idx_hd, true);
                 lw.qsa.idx_k_norm = ld.norm_f32(ap + "indexer.k_layernorm.weight", idx_hd, true);
             }
@@ -3149,8 +3144,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         if (lw.has_ple) {
             if (ld.is_gguf()) {
                 if (bundle.contains(gp + "ple_key.weight")) {
-                    lw.ple.key = ld.dense(gp + "ple_key.weight", hc_dim, ple_embed_dim);
-                    lw.ple.value = ld.dense(gp + "ple_value.weight", hidden, ple_embed_dim);
+                    lw.ple.key = ld.dense(gp + "ple_key.weight", hc_dim, ple_embed_dim,
+                                          weights::DenseFormat::bf16);
+                    lw.ple.value = ld.dense(gp + "ple_value.weight", hidden, ple_embed_dim,
+                                            weights::DenseFormat::bf16);
                     lw.ple.norm_key = ld.norm_f32(gp + "ple_norm_key.weight", hc_dim, false);
                     lw.ple.norm_query = ld.norm_f32(gp + "ple_norm_query.weight", hc_dim, false);
                     lw.ple.norm_conv = ld.norm_f32(gp + "ple_norm_conv.weight", hc_dim, false);
@@ -3161,8 +3158,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             } else {
                 const std::string pp = hp + "ple.";
                 if (has_hf_linear(bundle, pp + "key_proj.weight")) {
-                    lw.ple.key = ld.dense(pp + "key_proj.weight", hc_dim, ple_embed_dim);
-                    lw.ple.value = ld.dense(pp + "value_proj.weight", hidden, ple_embed_dim);
+                    lw.ple.key = ld.dense(pp + "key_proj.weight", hc_dim, ple_embed_dim,
+                                          weights::DenseFormat::bf16);
+                    lw.ple.value = ld.dense(pp + "value_proj.weight", hidden, ple_embed_dim,
+                                            weights::DenseFormat::bf16);
                     lw.ple.norm_key = ld.norm_f32(pp + "norm_key.weight", hc_dim, true);
                     lw.ple.norm_query = ld.norm_f32(pp + "norm_query.weight", hc_dim, true);
                     lw.ple.norm_conv = ld.norm_f32(pp + "norm_conv.weight", hc_dim, true);
@@ -3434,6 +3433,9 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     auto w = std::make_unique<MtpWeights>();
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
+    if (dense_fmt == weights::DenseFormat::mxfp8 && !cfg.facts.has_block_scaled_mma) {
+        dense_fmt = cfg.facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::int8;
+    }
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
         dense_fmt = weights::DenseFormat::int8;
     }

@@ -272,22 +272,11 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
             const std::size_t dst_tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
             const std::size_t dst_off = dst_tok_h * k_gqa_head_dim;
             if constexpr (Kind == PackAppendKind::fp8) {
-                (void)aux_dst_raw;
-                auto* k_dst = static_cast<uint8_t*>(k_dst_raw);
-                auto* v_dst = static_cast<uint8_t*>(v_dst_raw);
-                float k0[4], k1[4], v0[4], v1[4];
-                load_bf16x4(k_src + src_off + 4 * lane, k0);
-                load_bf16x4(k_src + src_off + 128 + 4 * lane, k1);
-                load_bf16x4(v_src + src_off + 4 * lane, v0);
-                load_bf16x4(v_src + src_off + 128 + 4 * lane, v1);
-                *reinterpret_cast<uint32_t*>(k_dst + dst_off + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k0[0], k0[1], k0[2], k0[3]);
-                *reinterpret_cast<uint32_t*>(k_dst + dst_off + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k1[0], k1[1], k1[2], k1[3]);
-                *reinterpret_cast<uint32_t*>(v_dst + dst_off + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
-                *reinterpret_cast<uint32_t*>(v_dst + dst_off + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+                auto* const k_dst = static_cast<uint8_t*>(k_dst_raw) + dst_off;
+                auto* const v_dst = static_cast<uint8_t*>(v_dst_raw) + dst_off;
+                auto* const aux_dst = static_cast<float2*>(aux_dst_raw) + dst_tok_h;
+                gqa_fp8_pack_warp_token(k_src + src_off, v_src + src_off, lane, k_dst, v_dst,
+                                        aux_dst);
             } else if constexpr (Kind == PackAppendKind::int8) {
                 auto* const k_dst = static_cast<int8_t*>(k_dst_raw) + dst_off;
                 auto* const v_dst = static_cast<int8_t*>(v_dst_raw) + dst_off;
@@ -599,10 +588,10 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         is_sealed_pack
             ? (seal_no_blocks && pack.k_sink != nullptr && pack.v_sink != nullptr &&
                pack.k_win != nullptr && pack.v_win != nullptr)
-            : (((pack.format == kv::Format::bf16 || pack.format == kv::Format::fp8) &&
-                pack.k_cache != nullptr && pack.v_cache != nullptr) ||
-               (pack.format == kv::Format::int8 && pack.k_cache != nullptr &&
-                pack.v_cache != nullptr && pack.aux_cache != nullptr));
+            : ((pack.format == kv::Format::bf16 && pack.k_cache != nullptr &&
+                pack.v_cache != nullptr) ||
+               ((pack.format == kv::Format::fp8 || pack.format == kv::Format::int8) &&
+                pack.k_cache != nullptr && pack.v_cache != nullptr && pack.aux_cache != nullptr));
     const bool can_fuse =
         kv_ptrs_ok && pack.tokens > 0 && pack.tokens == append.tokens && pack.pos0 == append.pos0 &&
         pack.pos_dev == append.pos_dev && pack.block_table == append.block_table &&
@@ -639,8 +628,8 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
     } else if (pack.format == kv::Format::fp8) {
         gqa_pack_and_index_append_kernel<PackAppendKind::fp8><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
-            pack.shape.kv_heads, pack.k_cache, pack.v_cache, nullptr, nullptr, nullptr, nullptr,
-            nullptr, static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight,
+            pack.shape.kv_heads, pack.k_cache, pack.v_cache, pack.aux_cache, nullptr, nullptr,
+            nullptr, nullptr, static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight,
             append.norm_eps, append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio,
             append.tokens, append.pos0, append.pos_dev, append.block_table, append.max_pages,
             append.k_raw_tail, append.k_pool_fp8);

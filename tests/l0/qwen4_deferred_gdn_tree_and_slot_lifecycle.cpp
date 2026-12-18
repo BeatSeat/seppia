@@ -2,6 +2,8 @@
 
 #include "core/convert.h"
 #include "core/cuda_check.h"
+#include "core/memory.h"
+#include "core/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/gdn/gdn.h"
@@ -551,6 +553,202 @@ bool test_batch_slots_two_bank_and_departure(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
+    kernels::gdn::Shape shape{};
+    shape.k_heads = 4;
+    shape.v_heads = 8;
+    shape.head_dim = 128;
+    shape.conv_k = 4;
+    shape.rms_eps = 1e-6f;
+    shape.head_map = kernels::gdn::HeadMap::grouped;
+
+    constexpr int k_slots = 16;
+    constexpr int k_tokens = 12;
+    const int qkv_dim = shape.qkv_dim();
+    const int val_dim = shape.value_dim();
+    const int v_heads = shape.v_heads;
+    const int key_dim = shape.key_dim();
+    const int64_t conv_stride = static_cast<int64_t>(shape.conv_state_elems());
+    const int64_t rec_stride = static_cast<int64_t>(shape.recurrent_state_elems());
+
+    auto rand_bf16 = [&](std::size_t n, float scale) {
+        std::vector<__nv_bfloat16> out(n);
+        for (auto& v : out) v = __float2bfloat16_rn(rng.uniform(-scale, scale));
+        return out;
+    };
+    auto rand_f32 = [&](std::size_t n, float lo, float hi) {
+        std::vector<float> out(n);
+        for (float& v : out) v = rng.uniform(lo, hi);
+        return out;
+    };
+
+    DeviceArray<float> d_conv_w(rand_f32(static_cast<std::size_t>(qkv_dim) * 4u, -0.3f, 0.3f));
+    DeviceArray<float> d_a_log(rand_f32(static_cast<std::size_t>(v_heads), -2.0f, -0.5f));
+    DeviceArray<float> d_dt_bias(rand_f32(static_cast<std::size_t>(v_heads), -0.5f, 0.5f));
+    DeviceArray<float> d_norm_w(rand_f32(128u, 0.5f, 1.5f));
+
+    std::vector<float> init_conv = rand_f32(static_cast<std::size_t>(k_slots) * conv_stride, -0.25f, 0.25f);
+    std::vector<float> init_rec = rand_f32(static_cast<std::size_t>(k_slots) * rec_stride, -0.1f, 0.1f);
+    DeviceArray<float> d_conv0(init_conv);
+    DeviceArray<float> d_conv1(std::vector<float>(init_conv.size(), 0.0f));
+    DeviceArray<float> d_rec_def(init_rec);
+    DeviceArray<float> d_conv_ref(init_conv);
+    DeviceArray<float> d_rec_ref(init_rec);
+
+    DeviceArray<__nv_bfloat16> d_qkv_stash0(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * qkv_dim));
+    DeviceArray<__nv_bfloat16> d_qkv_stash1(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * qkv_dim));
+    DeviceArray<__nv_bfloat16> d_cin_stash0(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * qkv_dim));
+    DeviceArray<__nv_bfloat16> d_cin_stash1(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * qkv_dim));
+    DeviceArray<__nv_bfloat16> d_a_stash0(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * v_heads));
+    DeviceArray<__nv_bfloat16> d_a_stash1(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * v_heads));
+    DeviceArray<__nv_bfloat16> d_b_stash0(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * v_heads));
+    DeviceArray<__nv_bfloat16> d_b_stash1(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * v_heads));
+
+    DeviceArray<int32_t> d_counters(std::vector<int32_t>(static_cast<std::size_t>(v_heads), 0));
+    DeviceArray<int32_t> d_cur_bank(std::vector<int32_t>{1});
+    DeviceArray<int32_t> d_prev_off(std::vector<int32_t>(k_slots, 0));
+    DeviceArray<int32_t> d_prev_acc(std::vector<int32_t>(k_slots, 0));
+    DeviceArray<kernels::SlotInput> d_step_slot(std::vector<kernels::SlotInput>(1));
+    DeviceArray<kernels::SlotInput> d_flush_slot(std::vector<kernels::SlotInput>(1));
+    DeviceArray<int32_t> d_flush_acc(std::vector<int32_t>(1, 0));
+    DeviceArray<__nv_bfloat16> d_out_def(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * val_dim));
+    DeviceArray<__nv_bfloat16> d_qkv_ref_tmp(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * qkv_dim));
+    DeviceArray<__nv_bfloat16> d_out_ref(std::vector<__nv_bfloat16>(static_cast<std::size_t>(k_tokens) * val_dim));
+
+    std::vector<DeviceArray<__nv_bfloat16>> d_qkv_all;
+    std::vector<DeviceArray<__nv_bfloat16>> d_z_all;
+    std::vector<DeviceArray<__nv_bfloat16>> d_a_all;
+    std::vector<DeviceArray<__nv_bfloat16>> d_b_all;
+    d_qkv_all.reserve(k_slots);
+    d_z_all.reserve(k_slots);
+    d_a_all.reserve(k_slots);
+    d_b_all.reserve(k_slots);
+    for (int s = 0; s < k_slots; ++s) {
+        d_qkv_all.emplace_back(rand_bf16(static_cast<std::size_t>(k_tokens) * qkv_dim, 0.35f));
+        d_z_all.emplace_back(rand_bf16(static_cast<std::size_t>(k_tokens) * val_dim, 0.35f));
+        d_a_all.emplace_back(rand_bf16(static_cast<std::size_t>(k_tokens) * v_heads, 0.35f));
+        d_b_all.emplace_back(rand_bf16(static_cast<std::size_t>(k_tokens) * v_heads, 0.35f));
+    }
+
+    kernels::gdn::DeferredBanks banks{};
+    banks.conv_state[0] = d_conv0.get();
+    banks.conv_state[1] = d_conv1.get();
+    banks.qkv_conv[0] = d_qkv_stash0.get();
+    banks.qkv_conv[1] = d_qkv_stash1.get();
+    banks.conv_in[0] = d_cin_stash0.get();
+    banks.conv_in[1] = d_cin_stash1.get();
+    banks.a[0] = d_a_stash0.get();
+    banks.a[1] = d_a_stash1.get();
+    banks.b[0] = d_b_stash0.get();
+    banks.b[1] = d_b_stash1.get();
+    banks.qkv_stride = qkv_dim;
+    banks.ba_stride = v_heads;
+    banks.cur_bank_dev = d_cur_bank.get();
+    banks.prev_slot_offsets = d_prev_off.get();
+    banks.prev_slot_accepted = d_prev_acc.get();
+
+    kernels::gdn::CommitLayerDesc desc{};
+    desc.qkv_conv = d_qkv_stash1.get();
+    desc.conv_in = d_cin_stash1.get();
+    desc.a = d_a_stash1.get();
+    desc.b = d_b_stash1.get();
+    desc.a_log = d_a_log.get();
+    desc.dt_bias = d_dt_bias.get();
+    desc.conv_state = d_conv1.get();
+    desc.rec_state = d_rec_def.get();
+    desc.qkv_stride = qkv_dim;
+    desc.ba_stride = v_heads;
+    desc.a_is_neg_exp = false;
+    desc.conv_slot_stride_elems = conv_stride;
+    desc.rec_slot_stride_elems = rec_stride;
+    DeviceArray<kernels::gdn::CommitLayerDesc> d_desc(std::vector<kernels::gdn::CommitLayerDesc>{desc});
+
+    auto pin_opt = cuda::try_pin(sizeof(kernels::SlotInput) * 2u + sizeof(int32_t));
+    cuda::PinnedHost pinned =
+        pin_opt ? std::move(*pin_opt)
+                : cuda::PinnedHost::unpinned(sizeof(kernels::SlotInput) * 2u + sizeof(int32_t));
+    auto* const h_step_slot = reinterpret_cast<kernels::SlotInput*>(pinned.data());
+    auto* const h_flush_slot = h_step_slot + 1;
+    auto* const h_flush_acc = reinterpret_cast<int32_t*>(h_flush_slot + 1);
+
+    cuda::Event ev_step_h2d = cuda::Event::create();
+    cuda::Event ev_flush_h2d = cuda::Event::create();
+    bool step_inflight = false;
+    bool flush_inflight = false;
+    cudaStream_t s = ctx.stream.get();
+
+    for (int sid = 0; sid < k_slots; ++sid) {
+        if (step_inflight) {
+            cuda::sync_stage(ev_step_h2d);
+            step_inflight = false;
+        }
+        *h_step_slot = kernels::SlotInput{
+            .slot_id = sid,
+            .token_id = 0,
+            .seq_tokens = 32 + sid,
+            .new_page_id = -1,
+            .new_logical_page = -1,
+            .draft_tokens = k_tokens - 1,
+            .offset_rows = 0,
+        };
+        CUDA_CHECK(cudaMemcpyAsync(d_step_slot.get(), h_step_slot, sizeof(kernels::SlotInput),
+                                   cudaMemcpyHostToDevice, s));
+        ev_step_h2d.record(s);
+        step_inflight = true;
+
+        (void)kernels::gdn::conv1d_recurrent_deferred_norm_gated_slots(
+            shape, d_qkv_all[static_cast<std::size_t>(sid)].get(), qkv_dim, d_conv_w.get(),
+            conv_stride, d_a_all[static_cast<std::size_t>(sid)].get(),
+            d_b_all[static_cast<std::size_t>(sid)].get(), d_a_log.get(), d_dt_bias.get(), false,
+            d_rec_def.get(), rec_stride, d_z_all[static_cast<std::size_t>(sid)].get(), val_dim,
+            d_norm_w.get(), d_out_def.get(), nullptr, nullptr, d_counters.get(), d_step_slot.get(),
+            1, k_tokens, banks, s, v_heads);
+
+        if (flush_inflight) {
+            cuda::sync_stage(ev_flush_h2d);
+            flush_inflight = false;
+        }
+        *h_flush_slot = *h_step_slot;
+        *h_flush_acc = k_tokens;
+        CUDA_CHECK(cudaMemcpyAsync(d_flush_slot.get(), h_flush_slot, sizeof(kernels::SlotInput),
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(d_flush_acc.get(), h_flush_acc, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        ev_flush_h2d.record(s);
+        flush_inflight = true;
+
+        kernels::gdn::commit_all_layers_slots(shape, d_desc.get(), 1, d_flush_slot.get(),
+                                              d_flush_acc.get(), 1, s);
+        const std::size_t off = static_cast<std::size_t>(sid) * static_cast<std::size_t>(conv_stride);
+        CUDA_CHECK(cudaMemcpyAsync(d_conv0.get() + off, d_conv1.get() + off,
+                                   static_cast<std::size_t>(conv_stride) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, s));
+    }
+
+    for (int sid = 0; sid < k_slots; ++sid) {
+        const auto su = static_cast<std::size_t>(sid);
+        float* const cs_ref = d_conv_ref.get() + su * static_cast<std::size_t>(conv_stride);
+        float* const rs_ref = d_rec_ref.get() + su * static_cast<std::size_t>(rec_stride);
+        kernels::gdn::conv1d_silu_strided(d_qkv_all[su].get(), qkv_dim, d_conv_w.get(), cs_ref,
+                                          cs_ref, d_qkv_ref_tmp.get(), k_tokens, qkv_dim, 4, s,
+                                          nullptr, -1, 0);
+        (void)kernels::gdn::recurrent_step_fused_norm_gated_q8(
+            shape, d_qkv_ref_tmp.get(), d_qkv_ref_tmp.get() + key_dim,
+            d_qkv_ref_tmp.get() + 2 * key_dim, qkv_dim, qkv_dim, qkv_dim, d_a_all[su].get(),
+            d_b_all[su].get(), d_a_log.get(), d_dt_bias.get(), false, rs_ref, rs_ref,
+            d_z_all[su].get(), val_dim, d_norm_w.get(), d_out_ref.get(), nullptr, nullptr,
+            d_counters.get(), k_tokens, s, nullptr, -1, 0, v_heads);
+    }
+    ctx.sync();
+
+    const float conv_err = max_abs_diff_f32(d_conv0.download(), d_conv_ref.download());
+    const float rec_err = max_abs_diff_f32(d_rec_def.download(), d_rec_ref.download());
+    const bool ok = (conv_err <= 1e-4f) && (rec_err <= 5e-3f);
+    std::printf("%s back_to_back_pinned_flush_h2d_race (conv_err=%.6f rec_err=%.6f)\n",
+                ok ? "PASS" : "FAIL", conv_err, rec_err);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -559,5 +757,6 @@ int main() {
     bool ok = true;
     ok &= test_solo_tree_two_bank_deferred(ctx, rng);
     ok &= test_batch_slots_two_bank_and_departure(ctx, rng);
+    ok &= test_back_to_back_pinned_flush_h2d_race(ctx, rng);
     return ok ? 0 : 1;
 }

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "kernels/common/tree_spec.h"
+#include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -258,6 +259,30 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
 bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
                           const std::filesystem::path& model_path);
 
+inline constexpr int k_suffix_hint_min_match_len = 6;
+inline constexpr int k_suffix_wide_min_match_len = 12;
+
+struct SuffixHint {
+    int32_t match_len = 0;
+    int32_t count = 0;
+    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1]{};
+};
+
+static_assert(std::is_trivially_copyable_v<SuffixHint>);
+static_assert(!std::is_polymorphic_v<SuffixHint>);
+
+struct TreeSuffixPlan {
+    int wide_tokens = 0;
+    SuffixHint hint{};
+};
+
+static_assert(std::is_trivially_copyable_v<TreeSuffixPlan>);
+static_assert(!std::is_polymorphic_v<TreeSuffixPlan>);
+
+TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_win,
+                                int wide_max_tokens, std::span<int32_t> out_tokens,
+                                int32_t placeholder_id = 0, int vocab_size = 0) noexcept;
+
 #ifdef SEPPIA_HAS_CUDA
 
 struct LayerWeights {
@@ -279,15 +304,6 @@ struct LayerWeights {
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
 static_assert(!std::is_polymorphic_v<LayerWeights>);
-
-struct SuffixHint {
-    int32_t match_len;
-    int32_t count;
-    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1];
-};
-
-static_assert(std::is_trivially_copyable_v<SuffixHint>);
-static_assert(!std::is_polymorphic_v<SuffixHint>);
 
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
@@ -774,6 +790,10 @@ class DFlash2 final : public draft::Drafter {
     cuda::PinnedHost cascade_io_pinned_{};
     cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
+    cuda::Event batch_commit_h2d_done_{};
+    cuda::Event batch_draft_h2d_done_{};
+    bool batch_commit_h2d_inflight_ = false;
+    bool batch_draft_h2d_inflight_ = false;
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
     model::GraphCache<BatchCommitGraphKey, std::monostate, 24> batch_commit_graphs_;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};

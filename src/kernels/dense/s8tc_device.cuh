@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
@@ -499,15 +500,7 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
 
 __device__ __forceinline__ uint32_t splitk_arrive_last(uint32_t* split_done, int tile_idx,
                                                        int split_k) {
-    uint32_t ticket = 0u;
-    // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                 : "=r"(ticket)
-                 : "l"(split_done + tile_idx)
-                 : "memory");
-    const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-    if (is_last != 0u) split_done[tile_idx] = 0u;
-    return is_last;
+    return splitk_arrive_last_u32(split_done, tile_idx, split_k);
 }
 
 __device__ __forceinline__ float sum_splitk_partials_cg(const float* base, int split_k,

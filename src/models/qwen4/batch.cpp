@@ -207,6 +207,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         if (state_->pending_gdn.solo_active || state_->pending_gdn.batch_active) {
             flush_pending_gdn_if_needed(stream);
         }
+        wait_step_in_consumed();
         if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
             slot0.new_logical_page < state_->max_pages_per_slot) {
             record_host_slot_page(*state_, 0, slot0.new_logical_page, slot0.new_page_id);
@@ -218,7 +219,6 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             }
         }
 
-        wait_step_in_consumed();
         StepInDev& in = *state_->step_io.in_host();
         in = {};
         in.tokens[0] = slot0.token_id;

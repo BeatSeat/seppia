@@ -55,6 +55,14 @@ draft::SlotCaps DFlash2::slot_caps() const noexcept {
 void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     (void)suffix_slots;
     last_stream_ = stream;
+    if (batch_commit_h2d_inflight_ && batch_commit_h2d_done_) {
+        cuda::sync_stage(batch_commit_h2d_done_);
+        batch_commit_h2d_inflight_ = false;
+    }
+    if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
+        cuda::sync_stage(batch_draft_h2d_done_);
+        batch_draft_h2d_inflight_ = false;
+    }
     batch_draft_graphs_.clear(stream);
     batch_commit_graphs_.clear(stream);
     extra_kv_rings_.clear();
@@ -102,6 +110,8 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     }
 
     if (!batch_draft_done_) batch_draft_done_ = cuda::Event::create();
+    if (!batch_commit_h2d_done_) batch_commit_h2d_done_ = cuda::Event::create();
+    if (!batch_draft_h2d_done_) batch_draft_h2d_done_ = cuda::Event::create();
 }
 
 void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
@@ -334,12 +344,19 @@ void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const
                            const uint16_t* taps_bf16_dev, Stream stream) {
     last_stream_ = stream;
     if (slot_id < 0 || slot_id >= slot_count_ || tokens.empty() || taps_bf16_dev == nullptr) return;
+    const int total_rows = static_cast<int>(tokens.size());
+    if (preprojected_taps_dev_ == taps_bf16_dev && preprojected_rows_ >= total_rows &&
+        ctx_kv_proj_dev_ != nullptr) {
+        const std::array<draft::ObserveSlot, 1> obs{
+            draft::ObserveSlot{slot_id, start_token_pos + 1, 0, total_rows}};
+        observe_slots(obs, tokens, taps_bf16_dev, cfg_.num_taps() * cfg_.hidden_size, stream);
+        return;
+    }
     if (slot_id == 0) {
         note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
         return;
     }
     observe_tokens(tokens);
-    const int total_rows = static_cast<int>(tokens.size());
     const int skip_rows = total_rows > ring_slots_ ? (total_rows - ring_slots_) : 0;
     const std::size_t tap_stride_elems =
         static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
@@ -427,6 +444,10 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
             rows > k_max_batch_draft_rows) {
             return false;
         }
+        if (batch_commit_h2d_inflight_ && batch_commit_h2d_done_) {
+            cuda::sync_stage(batch_commit_h2d_done_);
+            batch_commit_h2d_inflight_ = false;
+        }
         auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
         for (int l = 0; l < cfg_.num_layers; ++l) {
             BatchCommitRings& rings = host_params->commit_rings[l];
@@ -441,6 +462,10 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
             batch_params_dev_->commit_rings, host_params->commit_rings,
             static_cast<std::size_t>(cfg_.num_layers) * sizeof(BatchCommitRings),
             cudaMemcpyHostToDevice, stream));
+        if (batch_commit_h2d_done_) {
+            batch_commit_h2d_done_.record(stream);
+            batch_commit_h2d_inflight_ = true;
+        }
         const int row_bucket = pick_commit_proj_bucket(
             rows, std::min(ctx_kv_proj_max_rows_, k_max_batch_draft_rows));
         auto emit_commit = [&]() {
@@ -662,6 +687,10 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     }
     const int block_tokens =
         want_tree ? min_req_nodes : batch_block_size(exec_slots, verify_row_cap, cfg_.block_size);
+    if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
+        cuda::sync_stage(batch_draft_h2d_done_);
+        batch_draft_h2d_inflight_ = false;
+    }
     auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
     BatchDeviceInputs& host_in = host_params->in;
     host_in.num_slots = exec_slots;
@@ -757,6 +786,10 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     sync_active_shortlist(stream);
     CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
                                cudaMemcpyHostToDevice, stream));
+    if (batch_draft_h2d_done_) {
+        batch_draft_h2d_done_.record(stream);
+        batch_draft_h2d_inflight_ = true;
+    }
 
     auto run_pass = [&]() {
         nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);

@@ -216,8 +216,7 @@ bool is_supported(kv::Format fmt, const Facts& facts) noexcept {
 }
 
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept {
-    (void)fmt;
-    (void)facts;
+    if (fmt == weights::DenseFormat::fp8) return facts.has_fp8;
     return true;
 }
 

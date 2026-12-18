@@ -96,6 +96,29 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
     gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
                                                       in.vision_path, in.ple_path);
+    const weights::DenseFormat dense_fmt = in.profile.precision.dense;
+    if (!in.model_path.empty() &&
+        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
+         dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
+        const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
+        const int idx_qh = cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_idx_q_heads;
+        const int idx_kvh = cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+        const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+        const std::size_t idx_elems =
+            static_cast<std::size_t>(num_full_layers(cfg)) *
+            static_cast<std::size_t>((idx_qh + idx_kvh) * idx_hd) *
+            static_cast<std::size_t>(hidden);
+        std::size_t ple_elems = 0;
+        if (cfg.ple_layer_idx >= 0) {
+            const int hc = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+            const int ple_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
+            ple_elems = static_cast<std::size_t>(hc * hidden + hidden) *
+                        static_cast<std::size_t>(ple_dim);
+        }
+        const std::size_t bf16_bytes = (idx_elems + ple_elems) * sizeof(uint16_t);
+        fp.static_dense_bytes +=
+            (dense_fmt == weights::DenseFormat::int4) ? (bf16_bytes * 3u / 4u) : (bf16_bytes / 2u);
+    }
     fp.default_kv_format = kv::Format::int8;
     fp.prefer_default_kv_format = true;
     const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));

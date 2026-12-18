@@ -451,6 +451,7 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
     Pack cur_pack[RowsPerWarp];
     if (p_beg < p_end) load_phase(p_beg, cur_pack);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     const __nv_bfloat16* const act = pdl_coherent(x);
 #pragma unroll 1
@@ -471,7 +472,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
         const float sum4 = warp_sum4(acc0[0] + acc1[0], acc0[1] + acc1[1],
                                      acc0[2] + acc1[2], acc0[3] + acc1[3], lane);
         if constexpr (k_gated_mix && KSplit == 1) {
-            pdl_launch_dependents();
             if (!row_valid[0]) return;
             const int s = lane >> 3;
             float sig = 0.0f;
@@ -520,7 +520,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
             for (int lr = 0; lr < RowsPerWarp; ++lr) sm_red[k_slice][row_warp][lr] = totals[lr];
         }
         __syncthreads();
-        pdl_launch_dependents();
         if (k_slice != 0) return;
 #pragma unroll
         for (int lr = 0; lr < RowsPerWarp; ++lr) {
@@ -529,8 +528,6 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
             for (int ks = 1; ks < KSplit; ++ks) s += sm_red[ks][row_warp][lr];
             totals[lr] = s;
         }
-    } else {
-        pdl_launch_dependents();
     }
 
     if constexpr (k_pair) {
@@ -747,6 +744,7 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
 
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
     const __nv_bfloat16* const act_coh = pdl_coherent(x);
 
     if (g_beg < g_end) {
@@ -796,7 +794,6 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     if (warp != 0) return;
 
@@ -822,6 +819,8 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             dst_tile[t0 * 16 + gid + 8] = sum.z;
             dst_tile[(t0 + 1) * 16 + gid + 8] = sum.w;
         }
+        __syncwarp();
+        pdl_launch_dependents();
         return;
     }
 
@@ -862,24 +861,22 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             const int d = row0 + (gid & 3);
             const int s_top = gid >> 2;
             const int s_bot = s_top + 2;
-            if (tok0 < active_m) {
-                float p_tok0 = 0.0f;
-                if (top_ok) {
-                    p_tok0 = fmaf(sigmoid_f32(s0 * top_scale), output.load_xn(d, tok0, s_top), 0.0f);
-                    p_tok0 = fmaf(sigmoid_f32(s2 * bot_scale), output.load_xn(d, tok0, s_bot), p_tok0);
-                }
-                const float partner0 = __shfl_xor_sync(0xFFFFFFFFu, p_tok0, 16);
-                if (gid < 4 && top_ok) output.store_mix(d, tok0, p_tok0 + partner0);
+            float p_tok0 = 0.0f;
+            if (tok0 < active_m && top_ok) {
+                p_tok0 = fmaf(sigmoid_f32(s0 * top_scale), output.load_xn(d, tok0, s_top), 0.0f);
+                p_tok0 = fmaf(sigmoid_f32(s2 * bot_scale), output.load_xn(d, tok0, s_bot), p_tok0);
             }
-            if (tok0 + 1 < active_m) {
-                float p_tok1 = 0.0f;
-                if (top_ok) {
-                    p_tok1 = fmaf(sigmoid_f32(s1 * top_scale), output.load_xn(d, tok0 + 1, s_top), 0.0f);
-                    p_tok1 =
-                        fmaf(sigmoid_f32(s3 * bot_scale), output.load_xn(d, tok0 + 1, s_bot), p_tok1);
-                }
-                const float partner1 = __shfl_xor_sync(0xFFFFFFFFu, p_tok1, 16);
-                if (gid < 4 && top_ok) output.store_mix(d, tok0 + 1, p_tok1 + partner1);
+            const float partner0 = __shfl_xor_sync(0xFFFFFFFFu, p_tok0, 16);
+            if (tok0 < active_m && gid < 4 && top_ok) output.store_mix(d, tok0, p_tok0 + partner0);
+
+            float p_tok1 = 0.0f;
+            if (tok0 + 1 < active_m && top_ok) {
+                p_tok1 = fmaf(sigmoid_f32(s1 * top_scale), output.load_xn(d, tok0 + 1, s_top), 0.0f);
+                p_tok1 = fmaf(sigmoid_f32(s3 * bot_scale), output.load_xn(d, tok0 + 1, s_bot), p_tok1);
+            }
+            const float partner1 = __shfl_xor_sync(0xFFFFFFFFu, p_tok1, 16);
+            if (tok0 + 1 < active_m && gid < 4 && top_ok) {
+                output.store_mix(d, tok0 + 1, p_tok1 + partner1);
             }
         } else {
             if (tok0 < active_m) {
@@ -892,6 +889,8 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
             }
         }
     }
+    __syncwarp();
+    pdl_launch_dependents();
 }
 
 template <int TokenMmas, class Output>

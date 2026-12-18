@@ -1,6 +1,7 @@
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
+#include "models/common/spec_helpers.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/chat.h"
 #include "serve/http.h"
@@ -344,8 +345,11 @@ void test_responses_and_anthropic_extensions() {
 
         const int32_t tok_a = fmt.tokenizer().encode("a", false)[0];
         const int32_t think_close = *fmt.tokenizer().token_id("</think>");
-        std::vector<int32_t> close_seq =
-            fmt.tokenizer().encode("\n\n" + std::string(text::k_default_thinking_close_note), false);
+        std::vector<int32_t> close_seq;
+        if (!text::k_default_thinking_close_note.empty()) {
+            close_seq = fmt.tokenizer().encode(
+                "\n\n" + std::string(text::k_default_thinking_close_note), false);
+        }
         close_seq.push_back(think_close);
         const int words = static_cast<int>((fmt.tokenizer().vocab_size() + 31) / 32);
         std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
@@ -944,9 +948,10 @@ class ConstraintDrivingEngine final : public Engine {
 void test_thinking_answer_reserve_and_loop_guard() {
     struct BudgetCase { int max_tok; std::optional<int> req; int reserve; int expect; };
     for (const BudgetCase& tc : {
-             BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 1},
-             {32, std::nullopt, 512, 16}, {64, std::nullopt, 512, 32}, {128, std::nullopt, 512, 64},
-             {256, std::nullopt, 512, 171}, {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
+             BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 0},
+             {32, std::nullopt, 512, 0}, {64, std::nullopt, 512, 0}, {128, std::nullopt, 512, 0},
+             {256, std::nullopt, 512, 0}, {512, std::nullopt, 512, 0},
+             {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
              {2048, std::nullopt, 512, 1536}, {2048, std::nullopt, 0, 0},
              {4096, std::nullopt, 512, 3584}, {4096, std::nullopt, 2000, 2731}, {4096, std::nullopt, 0, 0},
              {256, 100, 512, 100}, {256, 256, 512, 0}, {256, 500, 512, 0}, {256, 0, 512, 0}, {256, -4, 512, 0},
@@ -1006,17 +1011,17 @@ void test_thinking_answer_reserve_and_loop_guard() {
         struct ReqCase { const char* path; Json body; int expected_budget; };
         for (const ReqCase& tc : {
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 2048}}), 1536},
-                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}), 171},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 256}, {"thinking_budget_tokens", 5}}), 5},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 256}, {"enable_thinking", false}}), 0},
-                 ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 128}}), 64},
+                 ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "enabled"}, {"budget_tokens", 6}}}}), 6},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "disabled"}}}}), 0},
-                 ReqCase{"/v1/responses", {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 64}}, 32},
+                 ReqCase{"/v1/responses", {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 1024}}, 683},
                  ReqCase{"/v1/responses",
                          {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 64}, {"reasoning", {{"effort", "none"}}}}, 0},
              }) {
@@ -1029,6 +1034,14 @@ void test_thinking_answer_reserve_and_loop_guard() {
                 measure_budget(*c, tc.expected_budget);
             }
         }
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}));
+        const auto c_short = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c_short != nullptr && !c_short->is_active());
+        SEPPIA_TEST_EQ(c_short->remaining_before_forced_close(), -1);
+        const auto g_short = models::eval_solo_constraint_gate(c_short.get(), 256, 8, 15, 16);
+        SEPPIA_TEST_CHECK(g_short.allow_mega && g_short.allow_wide && g_short.allow_cascade);
 
         (void)post_json(ts.cli, "/v1/chat/completions",
                         chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 32}, {"thinking_budget_tokens", 32}}));

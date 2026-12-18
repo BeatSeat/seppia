@@ -46,7 +46,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `MODEL` *(positional)* | `SEPPIA_MODEL`, `SEPPIA_MODEL_PATH` | — | Model checkpoint directory (Safetensors) or `.gguf` file (`SEPPIA_MODEL` takes priority over `SEPPIA_MODEL_PATH`; mutually exclusive with `--model`/`--models-config` in `serve`) |
+| `MODEL` *(positional)* | `SEPPIA_MODEL`, `SEPPIA_MODEL_PATH`, `SEPPIA_MODELS` | — | Model checkpoint path (Safetensors directory or `.gguf` file), local name under `$SEPPIA_MODELS` (default `~/.seppia/models`, `~/.cache/seppia/models`), or HuggingFace cache repo ID (`org/repo`, `org/repo@rev`, `org/repo/subpath` via `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`). `SEPPIA_MODEL` takes priority over `SEPPIA_MODEL_PATH`; mutually exclusive with `--model`/`--models-config` in `serve` |
 | `--device N` | `SEPPIA_DEVICE` | `0` | CUDA device index (`>= 0`) |
 | `--profile {auto,3090,4090,5090,none}` *(advanced)* | `SEPPIA_PROFILE` | `auto` | GPU serving profile preset (see [Section 7](#7-profiles--warmup-presets)) |
 | `--quant COMP=FMT[,...]` | `SEPPIA_QUANT`, `SEPPIA_DENSE`, `SEPPIA_EXL3_DENSE`, `SEPPIA_DRAFTER_QUANT`/`SEPPIA_DRAFT_QUANT`, `SEPPIA_KV`, `SEPPIA_VISION_QUANT` | Profile default | Repeatable quantization spec (`_` normalizes to `-`); components: `dense`, `exl3-dense` (`exl3_dense`), `drafter` (`draft`), `kv`, `vision` (details below) |
@@ -85,13 +85,13 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in co
 
 | Component | Allowed Formats | Env Var Equivalent |
 |---|---|---|
-| `dense` | `auto`, `native`, `bf16`, `fp8`, `int8`, `int4` *(parser also accepts GGUF/EXL3 storage names: `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4`, `exl3`)* | `SEPPIA_QUANT`, `SEPPIA_DENSE` |
+| `dense` | `auto`, `native`, `bf16`, `fp8`, `mxfp8`, `int8`, `int4` *(parser also accepts GGUF/EXL3 storage names: `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4`, `exl3`; `mxfp8` uses native `sm_120` cuBLASLt `VEC32_UE8M0` block-scaled FP8 dense prefill and keeps `lm_head` in `fp8`)* | `SEPPIA_QUANT`, `SEPPIA_DENSE` |
 | `exl3-dense` *(alias: `exl3_dense`)* | `native`, `q8_0` | `SEPPIA_QUANT`, `SEPPIA_EXL3_DENSE` |
 | `drafter` *(alias: `draft`)* | `int4`, `int8`, `bf16` | `SEPPIA_QUANT`, `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` |
 | `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_QUANT`, `SEPPIA_KV` |
 | `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_QUANT`, `SEPPIA_VISION_QUANT` |
 
-*Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8` or `--quant dense=bf16` to select dense projection precision.*
+*Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8`, `--quant dense=mxfp8` (Blackwell `sm_120`), or `--quant dense=bf16` to select dense projection precision.*
 
 ### `--layer-policy` Syntax
 
@@ -247,7 +247,7 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--structured-outputs [on\|off]`, `--no-structured-outputs` | — | `on` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (`on/off/1/0/true/false`; `off` returns HTTP `400`; bare flag sets `on`; `--no-structured-outputs` aliases `off`) |
 | `--thinking-answer-reserve N` | — | `512` (`0` = off) | Reserve at least `min(N, max(min(64, max_new_tokens/2), max_new_tokens/3))` tokens for the final answer when thinking is enabled and no explicit request thinking budget is set (`>= 0`, `0` disables) |
 | `--thinking-loop-guard [off\|on\|N]`, `--no-thinking-loop-guard` | — | `on` (`32`) | Force-close thinking when a trailing `N`-gram repeats within the last 2048 thinking tokens (`off`/`false`/`0` disables; bare flag or `on`/`true` uses `32`; `N` in `[8, 128]`) |
-| `--thinking-close-note TEXT` | — | `"I have thought enough; I will act now."` | Transition text inserted (with `\n\n` prefix) before `</think>` when `--thinking-answer-reserve` or a thinking budget closes thinking (`""` forces raw `</think>` only) |
+| `--thinking-close-note TEXT` | — | `""` *(raw `</think>`)* | Transition text inserted (with `\n\n` prefix) before `</think>` when `--thinking-answer-reserve` or a thinking budget closes thinking (`""` forces raw `</think>` only) |
 | `--thinking-loop-note TEXT` | — | `"I am repeating myself; let me stop thinking and give a direct answer now."` | Transition text inserted (with `\n\n` prefix) before `</think>` when `--thinking-loop-guard` closes thinking (`""` forces raw `</think>` only) |
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
@@ -374,12 +374,13 @@ All CLI flags take precedence over environment variables. Engine environment var
 
 | Env Var | CLI Equivalent | Default | Allowed Values / Description |
 |---|---|---|---|
-| `SEPPIA_MODEL` | `MODEL` | — | Model checkpoint directory or `.gguf` path (takes priority over `SEPPIA_MODEL_PATH`) |
-| `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint directory or `.gguf` path if `SEPPIA_MODEL` is unset |
+| `SEPPIA_MODEL` | `MODEL` | — | Model checkpoint directory, `.gguf` path, bare store name, or HuggingFace `org/repo` (takes priority over `SEPPIA_MODEL_PATH`) |
+| `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint path/name if `SEPPIA_MODEL` is unset |
+| `SEPPIA_MODELS` | — | `~/.seppia/models`, `~/.cache/seppia/models` | Primary local model store searched before HuggingFace cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`; set `off` to disable) |
 | `SEPPIA_DEVICE` | `--device` | `0` | CUDA device index (`>= 0`) |
 | `SEPPIA_PROFILE` | `--profile` | `auto` | GPU serving profile: `auto`, `3090`, `4090`, `5090`, `none` |
 | `SEPPIA_QUANT` | `--quant` | Profile default | Compound comma-separated `COMP=FMT` quantization spec (`dense`, `exl3-dense`, `drafter`/`draft`, `kv`, `vision`; `_` normalizes to `-`) |
-| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
+| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `mxfp8`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
 | `SEPPIA_EXL3_DENSE` | `--quant exl3-dense=...` | Profile default | EXL3 dense weight mode: `native`, `q8_0` |
 | `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` | `--quant drafter=...` | Profile default | Drafter dense weight format: `int4`, `int8`, `bf16` |
 | `SEPPIA_KV` | `--quant kv=...` | Profile default | KV cache format: `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` |

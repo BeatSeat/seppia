@@ -1316,22 +1316,13 @@ __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
     sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
 }
 
-__device__ __forceinline__ void store_qsa_elem(__nv_bfloat16* dst_bf16, uint8_t* dst_fp8, int idx,
-                                               __nv_bfloat16 val) {
-    if (dst_fp8 != nullptr) {
-        dst_fp8[idx] = seppia::kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
-    } else {
-        dst_bf16[idx] = val;
-    }
-}
-
 template <int k_n_threads>
 __device__ __forceinline__ void rmsnorm_neox_rope_head(
     const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
     float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
-    uint8_t* __restrict__ dst_fp8 = nullptr, int8_t* __restrict__ dst_i8 = nullptr,
-    uint16_t* __restrict__ dst_i8_scales = nullptr) {
+    uint8_t* __restrict__ dst_fp8 = nullptr, float* __restrict__ dst_fp8_scale = nullptr,
+    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms =
@@ -1341,17 +1332,22 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
         (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
 
     if (!apply_rope || rotary_dim <= 0) {
-        if (dst_i8 != nullptr) {
+        if (dst_fp8 != nullptr) {
+            __syncthreads();
+            seppia::kernels::attn::detail::gqa_fp8_store_block<k_n_threads>(
+                tid < head_dim ? __bfloat162float(normed) : 0.0f, tid, head_dim, smem, dst_fp8,
+                dst_fp8_scale);
+        } else if (dst_i8 != nullptr) {
             seppia::kernels::attn::detail::gqa_i8_store_warp32(
                 tid < head_dim ? __bfloat162float(normed) : 0.0f, tid, head_dim, dst_i8,
                 dst_i8_scales);
         } else if (tid < head_dim) {
-            store_qsa_elem(dst, dst_fp8, tid, normed);
+            dst[tid] = normed;
         }
         return;
     }
 
-    if (dst_i8 != nullptr) {
+    if (dst_fp8 != nullptr || dst_i8 != nullptr) {
         if (tid < head_dim) s_rot[tid] = __bfloat162float(normed);
         __syncthreads();
         const int half_dim = rotary_dim >> 1;
@@ -1365,8 +1361,13 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
             s_rot[tid + half_dim] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
         }
         __syncthreads();
-        seppia::kernels::attn::detail::gqa_i8_store_warp32(
-            tid < head_dim ? s_rot[tid] : 0.0f, tid, head_dim, dst_i8, dst_i8_scales);
+        if (dst_fp8 != nullptr) {
+            seppia::kernels::attn::detail::gqa_fp8_store_block<k_n_threads>(
+                tid < head_dim ? s_rot[tid] : 0.0f, tid, head_dim, smem, dst_fp8, dst_fp8_scale);
+        } else {
+            seppia::kernels::attn::detail::gqa_i8_store_warp32(
+                tid < head_dim ? s_rot[tid] : 0.0f, tid, head_dim, dst_i8, dst_i8_scales);
+        }
         return;
     }
 
@@ -1380,10 +1381,10 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
         rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
         const float x0 = s_rot[tid];
         const float x1 = s_rot[tid + half_dim];
-        store_qsa_elem(dst, dst_fp8, tid, __float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
-        store_qsa_elem(dst, dst_fp8, tid + half_dim, __float2bfloat16_rn(fmaf(x0, s, x1 * c)));
+        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
     } else if (tid >= rotary_dim && tid < head_dim) {
-        store_qsa_elem(dst, dst_fp8, tid, normed);
+        dst[tid] = normed;
     }
 }
 
@@ -1420,31 +1421,31 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     };
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
-        if (tid < head_dim) {
-            const std::size_t src_off = static_cast<std::size_t>(token) * v_row_stride +
-                                        static_cast<std::size_t>(vh) * head_dim + tid;
-            const __nv_bfloat16 val = v_src[src_off];
-            if (direct_kv) {
-                const int64_t ptok = map_kv_ptok();
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + vh;
-                const std::size_t kv_off = tok_h * head_dim + tid;
-                if (kv_store.kv_fmt == kv::Format::fp8) {
-                    static_cast<uint8_t*>(kv_store.v_cache)[kv_off] =
-                        seppia::kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
-                } else if (kv_store.kv_fmt == kv::Format::int8) {
-                    const int groups = head_dim >> 5;
-                    seppia::kernels::attn::detail::gqa_i8_store_warp32(
-                        __bfloat162float(val), tid, head_dim,
-                        static_cast<int8_t*>(kv_store.v_cache) + tok_h * head_dim,
-                        static_cast<uint16_t*>(kv_store.aux_cache) + tok_h * (2 * groups) + groups);
-                } else {
-                    static_cast<__nv_bfloat16*>(kv_store.v_cache)[kv_off] = val;
-                }
-            } else {
-                const std::size_t dst_off =
-                    (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
-                v_out[dst_off] = val;
+        const __nv_bfloat16 val =
+            (tid < head_dim) ? v_src[static_cast<std::size_t>(token) * v_row_stride +
+                                     static_cast<std::size_t>(vh) * head_dim + tid]
+                             : __nv_bfloat16{};
+        if (direct_kv) {
+            const int64_t ptok = map_kv_ptok();
+            const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + vh;
+            if (kv_store.kv_fmt == kv::Format::fp8) {
+                seppia::kernels::attn::detail::gqa_fp8_store_block<k_threads>(
+                    tid < head_dim ? __bfloat162float(val) : 0.0f, tid, head_dim, smem,
+                    static_cast<uint8_t*>(kv_store.v_cache) + tok_h * head_dim,
+                    &(static_cast<float2*>(kv_store.aux_cache)[tok_h].y));
+            } else if (kv_store.kv_fmt == kv::Format::int8) {
+                const int groups = head_dim >> 5;
+                seppia::kernels::attn::detail::gqa_i8_store_warp32(
+                    tid < head_dim ? __bfloat162float(val) : 0.0f, tid, head_dim,
+                    static_cast<int8_t*>(kv_store.v_cache) + tok_h * head_dim,
+                    static_cast<uint16_t*>(kv_store.aux_cache) + tok_h * (2 * groups) + groups);
+            } else if (tid < head_dim) {
+                static_cast<__nv_bfloat16*>(kv_store.v_cache)[tok_h * head_dim + tid] = val;
             }
+        } else if (tid < head_dim) {
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
+            v_out[dst_off] = val;
         }
         seppia::kernels::pdl_trigger();
         return;
@@ -1453,6 +1454,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     const __nv_bfloat16* src = nullptr;
     __nv_bfloat16* dst = nullptr;
     uint8_t* dst_fp8 = nullptr;
+    float* dst_fp8_scale = nullptr;
     int8_t* dst_i8 = nullptr;
     uint16_t* dst_i8_scales = nullptr;
     const float* norm_w = nullptr;
@@ -1471,6 +1473,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
             const std::size_t kv_base = tok_h * head_dim;
             if (kv_store.kv_fmt == kv::Format::fp8) {
                 dst_fp8 = static_cast<uint8_t*>(kv_store.k_cache) + kv_base;
+                dst_fp8_scale = &(static_cast<float2*>(kv_store.aux_cache)[tok_h].x);
             } else if (kv_store.kv_fmt == kv::Format::int8) {
                 const int groups = head_dim >> 5;
                 dst_i8 = static_cast<int8_t*>(kv_store.k_cache) + kv_base;
@@ -1490,7 +1493,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot,
-                                      dst_fp8, dst_i8, dst_i8_scales);
+                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
     seppia::kernels::pdl_trigger();
 }
 
@@ -2360,7 +2363,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                      (direct_kv || k_out != nullptr),
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
     SEPPIA_CHECK(!direct_kv || (v_src != nullptr &&
-                                (kv.kv_fmt == kv::Format::bf16 || kv.kv_fmt == kv::Format::fp8 ||
+                                (kv.kv_fmt == kv::Format::bf16 ||
+                                 (kv.kv_fmt == kv::Format::fp8 && kv.aux_cache != nullptr) ||
                                  (kv.kv_fmt == kv::Format::int8 && kv.aux_cache != nullptr &&
                                   (head_dim % 32) == 0))),
                  "qwen4::qsa_qkv_prep_bf16: invalid direct kv store");

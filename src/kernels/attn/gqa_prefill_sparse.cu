@@ -1,10 +1,29 @@
 #include "kernels/attn/gqa_prefill_device.cuh"
+#include "kernels/attn/gqa_prefill_sparse_fp8tc.cuh"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 namespace seppia::kernels::attn::detail {
 namespace {
+
+int gqa_device_cc() {
+    static std::atomic<int> cached[32]{};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 32) return 0;
+    int cc = cached[dev].load(std::memory_order_acquire);
+    if (cc == 0) {
+        int major = 0;
+        int minor = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+        cc = major * 10 + minor;
+        cached[dev].store(cc, std::memory_order_release);
+    }
+    return cc;
+}
 
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, 3)
@@ -304,7 +323,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
         auto* const s_v = s_buf_base + 16 * k_gqa_d;
-        auto fetch_fp8_pair = [&](const void* cache, int tile, uint4& raw0, uint4& raw1) {
+        const auto* const a_ptr = static_cast<const float2*>(aux_cache);
+        auto fetch_fp8_pair = [&](const void* cache, bool is_v, int tile, uint4& raw0, uint4& raw1,
+                                  float& sc0, float& sc1) {
             const auto* const ptr = static_cast<const uint8_t*>(cache);
             const int r0 = tid >> 4;
             const int c = tid & 15;
@@ -314,28 +335,37 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const int tok1 = resolve_row(tile, r0 + 8, qm1);
             raw0 = make_uint4(0u, 0u, 0u, 0u);
             raw1 = make_uint4(0u, 0u, 0u, 0u);
+            sc0 = 0.0f;
+            sc1 = 0.0f;
             if (tok0 >= 0) {
                 const int p0_tok = gqa_map_tok(block_table, max_pages, tok0);
-                raw0 = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g) * k_gqa_d +
-                    c * 16));
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
+                raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                const float2 s2 = __ldg(a_ptr + tok_h);
+                sc0 = is_v ? s2.y : s2.x;
             }
             if (tok1 >= 0) {
                 const int p1_tok = gqa_map_tok(block_table, max_pages, tok1);
-                raw1 = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g) * k_gqa_d +
-                    c * 16));
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
+                raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                const float2 s2 = __ldg(a_ptr + tok_h);
+                sc1 = is_v ? s2.y : s2.x;
             }
         };
-        auto store_fp8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1) {
-            store_swizzled_fp8x16_as_bf16(dst, tid >> 4, tid & 15, r0);
-            store_swizzled_fp8x16_as_bf16(dst, (tid >> 4) + 8, tid & 15, r1);
+        auto store_fp8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1, float sc0,
+                                  float sc1) {
+            store_swizzled_fp8x16_as_bf16(dst, tid >> 4, tid & 15, r0, sc0);
+            store_swizzled_fp8x16_as_bf16(dst, (tid >> 4) + 8, tid & 15, r1, sc1);
         };
 
         if (total_tiles > 0) {
             uint4 rk0, rk1;
-            fetch_fp8_pair(k_cache, 0, rk0, rk1);
-            store_fp8_pair(s_k, rk0, rk1);
+            float sk0 = 0.0f;
+            float sk1 = 0.0f;
+            fetch_fp8_pair(k_cache, false, 0, rk0, rk1, sk0, sk1);
+            store_fp8_pair(s_k, rk0, rk1, sk0, sk1);
         }
 
 #pragma unroll 1
@@ -343,7 +373,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
             __syncthreads();
 
             uint4 rv0, rv1;
-            fetch_fp8_pair(v_cache, tile, rv0, rv1);
+            float sv0 = 0.0f;
+            float sv1 = 0.0f;
+            fetch_fp8_pair(v_cache, true, tile, rv0, rv1, sv0, sv1);
 
             const uint32_t my_row_mask = tile_row_mask(tile);
             const bool active = (warp < n_q) && (my_row_mask != 0u);
@@ -352,15 +384,17 @@ gqa_prefill_sparse_grouped_tc_kernel(
             uint32_t pb1 = 0u;
             if (active) compute_qk_softmax(s_k, my_row_mask, pb0, pb1);
 
-            store_fp8_pair(s_v, rv0, rv1);
+            store_fp8_pair(s_v, rv0, rv1, sv0, sv1);
             __syncthreads();
 
             uint4 rk0{};
             uint4 rk1{};
+            float sk0 = 0.0f;
+            float sk1 = 0.0f;
             const bool has_next = (tile + 1 < total_tiles);
-            if (has_next) fetch_fp8_pair(k_cache, tile + 1, rk0, rk1);
+            if (has_next) fetch_fp8_pair(k_cache, false, tile + 1, rk0, rk1, sk0, sk1);
             if (active) compute_pv(s_v, pb0, pb1);
-            if (has_next) store_fp8_pair(s_k, rk0, rk1);
+            if (has_next) store_fp8_pair(s_k, rk0, rk1, sk0, sk1);
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
         auto* const s_v = s_buf_base + 16 * k_gqa_d;
@@ -796,43 +830,6 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
 }
 
-__device__ __forceinline__ int resolve_grouped_tok_u8(
-    int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
-    int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
-    if (tile < n_u_tiles) {
-        const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
-        if (u_idx < n_unique) {
-            const uint32_t entry = u_list[u_idx];
-            qmask_out = entry & 0xFFu;
-            return (static_cast<int>(entry >> 8) << cr_shift) | (row & cr_mask);
-        }
-        qmask_out = 0u;
-        return -1;
-    }
-    const int tok = min_tail + (tile - n_u_tiles) * k_pf_u8_kv_tile + row;
-    uint32_t qm = 0u;
-    if (tok < max_kv_end) {
-#pragma unroll
-        for (int w = 0; w < k_pf_u8_nw; ++w) {
-            if (w < n_q) {
-                const int kv_w = min(p0 + qi_base + w + 1, kvl);
-                const int ts_w = kv_w & ~cr_mask;
-                if (tok >= ts_w && tok < kv_w) qm |= (1u << w);
-            }
-        }
-    }
-    qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
-}
-
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_u8_nt, 1)
 gqa_prefill_sparse_grouped_u8_tc_kernel(
@@ -1173,7 +1170,9 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
             }
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-        auto fetch_fp8_tile64 = [&](const void* cache, int tile, uint4 (&raw)[4]) {
+        const auto* const a_ptr = static_cast<const float2*>(aux_cache);
+        auto fetch_fp8_tile64 = [&](const void* cache, bool is_v, int tile, uint4 (&raw)[4],
+                                    float (&sc)[4]) {
             const auto* const ptr = static_cast<const uint8_t*>(cache);
             const int r0 = tid >> 4;
             const int c = tid & 15;
@@ -1183,27 +1182,31 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                 const int tok = resolve_row(tile, r0 + p * 16, qm_dummy);
                 if (tok >= 0) {
                     const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                    raw[p] = __ldg(reinterpret_cast<const uint4*>(
-                        ptr + (static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g) * k_gqa_d +
-                        c * 16));
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
+                    raw[p] = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc[p] = is_v ? s2.y : s2.x;
                 } else {
                     raw[p] = make_uint4(0u, 0u, 0u, 0u);
+                    sc[p] = 0.0f;
                 }
             }
         };
-        auto store_fp8_tile64 = [&](uint16_t* dst, const uint4 (&raw)[4]) {
+        auto store_fp8_tile64 = [&](uint16_t* dst, const uint4 (&raw)[4], const float (&sc)[4]) {
             const int r0 = tid >> 4;
             const int c = tid & 15;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                store_swizzled_fp8x16_as_bf16(dst, r0 + p * 16, c, raw[p]);
+                store_swizzled_fp8x16_as_bf16(dst, r0 + p * 16, c, raw[p], sc[p]);
             }
         };
 
         if (total_tiles > 0) {
             uint4 rk[4];
-            fetch_fp8_tile64(k_cache, 0, rk);
-            store_fp8_tile64(s_k, rk);
+            float sk[4];
+            fetch_fp8_tile64(k_cache, false, 0, rk, sk);
+            store_fp8_tile64(s_k, rk, sk);
         }
 
 #pragma unroll 1
@@ -1211,7 +1214,8 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
             __syncthreads();
 
             uint4 rv[4];
-            fetch_fp8_tile64(v_cache, tile, rv);
+            float sv[4];
+            fetch_fp8_tile64(v_cache, true, tile, rv, sv);
 
             uint32_t rmask[4];
             uint32_t pb0[4] = {};
@@ -1219,19 +1223,20 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
             const bool active = build_row_masks(tile, rmask);
             if (active) compute_qk_softmax_tile64(s_k, rmask, pb0, pb1);
 
-            store_fp8_tile64(s_v, rv);
+            store_fp8_tile64(s_v, rv, sv);
             __syncthreads();
 
             uint4 rk[4];
+            float sk[4];
             const bool has_next = (tile + 1 < total_tiles);
-            if (has_next) fetch_fp8_tile64(k_cache, tile + 1, rk);
+            if (has_next) fetch_fp8_tile64(k_cache, false, tile + 1, rk, sk);
             if (active) {
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
                     if (rmask[sub] != 0u) compute_pv_sub(s_v + sub * 16 * k_gqa_d, pb0[sub], pb1[sub]);
                 }
             }
-            if (has_next) store_fp8_tile64(s_k, rk);
+            if (has_next) store_fp8_tile64(s_k, rk, sk);
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
         const auto* const a_ptr = static_cast<const uint16_t*>(aux_cache);
@@ -1414,6 +1419,22 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                                  cudaStream_t stream) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
     if (can_group_sparse_u8(args, kv_len)) {
+        if constexpr (Tag::k_kind == GqaKvKind::fp8 && !RotateQOut) {
+            const int cc = gqa_device_cc();
+#ifdef SEPPIA_HAS_SM120A
+            if (cc >= 120) {
+                launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(
+                    args, dense_tokens, sparse_tokens, kv_len, gate_hs, gate_rs, scale_log2e,
+                    stream);
+                return;
+            }
+#endif
+            if (cc >= 89) {
+                fp8tc::launch_fp8tc_impl(args, dense_tokens, sparse_tokens, kv_len, gate_hs,
+                                         gate_rs, scale_log2e, stream);
+                return;
+            }
+        }
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseGroupedU8Smem<Tag::k_is_seal>::k_bytes);
         set_dynamic_smem_once(gqa_prefill_sparse_grouped_u8_tc_kernel<Tag, RotateQOut>, k_smem,

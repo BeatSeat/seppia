@@ -201,6 +201,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->draft_fork_event = cuda::Event::create();
     state_->draft_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
+    state_->ev_flush_gdn_h2d_done = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
     state_->prefill_tok_done[1] = cuda::Event::create();
@@ -265,6 +266,10 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         if (state_->step_in_in_flight && state_->ev_in_consumed) {
             cuda::drain_teardown(state_->ev_in_consumed);
             state_->step_in_in_flight = false;
+        }
+        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+            cuda::drain_teardown(state_->ev_flush_gdn_h2d_done);
+            state_->flush_gdn_h2d_in_flight = false;
         }
         for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
             if (state_->prefill_tok_in_flight[i]) {
@@ -839,7 +844,10 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
     const int hc_dim = hc_count * model_.hidden;
     nn::Ctx mp = nn::Ctx::measure();
     auto hc_state = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
-    auto hc_norm = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
+    HcPrefillCache hc_cache = init_hc_prefill_cache(mp, m_chunk);
+    HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
+    auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
+                                    : mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
     if (num_taps_ > 0) (void)mp.alloc<uint16_t>(m_chunk, num_taps_ * model_.hidden);
     (void)mp.alloc<int32_t>(m_chunk, 3);
     if (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
@@ -855,12 +863,13 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
-                  false, nullptr, nullptr);
+                  false, nullptr, nullptr, nullptr, 0, nullptr, {}, nullptr, hc_cache_ptr,
+                  next_layer_hc(il, model_.num_layers));
     }
     {
         bool dummy_q8 = false;
         (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
-                         dummy_q8);
+                         dummy_q8, hc_cache_ptr);
     }
     const int head_rows = std::min(std::max(1, state_->max_slots), k_lm_head_strip_rows);
     for (int rows : {1, head_rows}) {
