@@ -6,7 +6,7 @@
 #include <ranges>
 #include <span>
 
-namespace seppia::models::qwen4 {
+namespace seppia::models {
 
 struct MtpWindow {
     int max_ctx = 0;
@@ -42,8 +42,8 @@ struct MtpWindow {
 
     void reanchor_at(int abs_pos) noexcept { pos_base = std::max(0, abs_pos); }
 
-    std::array<int32_t, 2> encode_meta(int pending_hc_pos) const noexcept {
-        return {pending_hc_pos, pos_base};
+    std::array<int32_t, 2> encode_meta(int pending_hidden_pos) const noexcept {
+        return {pending_hidden_pos, pos_base};
     }
 
     bool can_adopt_meta(std::span<const int32_t> meta) const noexcept {
@@ -67,4 +67,4 @@ constexpr auto mtp_kv_scratch_probe_tokens(int chunk_cap) noexcept {
     return std::views::iota(1, std::max(0, chunk_cap) + 1);
 }
 
-}
+}  // namespace seppia::models

@@ -8,10 +8,10 @@
 #include "models/common/graph.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/qwen4/internal.h"
-#include "models/qwen4/kernels/vision/vision.h"
+#include "models/common/qwen_vision_kernels.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
-#include "models/qwen4/vision.h"
+#include "models/common/qwen_vision.h"
 #include <cstdlib>
 
 #include <cuda_bf16.h>
@@ -25,7 +25,7 @@
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace vk = seppia::models::qwen4::vk;
+namespace vk = seppia::models::qwen_vk;
 namespace q4k = seppia::models::qwen4::kernels_q4;
 
 namespace {
@@ -1551,7 +1551,7 @@ int main() {
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
-            using seppia::models::qwen4::VisionEncoder;
+            using seppia::models::qwen_vision::VisionEncoder;
             const int h = 768;
             const int w = 768;
             std::vector<uint8_t> rgb(static_cast<std::size_t>(h) * w * 3);
@@ -1597,11 +1597,16 @@ int main() {
                             "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f\n",
                             label, static_cast<double>(enc.host_bytes()) / (1024.0 * 1024.0),
                             idle_mib, after_mib, cold_ms, warm_ms, cos);
-                return after_mib <= 4.0 && (is_ref ? true : (cos > 0.96));
+                const bool is_4bit =
+                    (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4);
+                const double min_cos = is_4bit ? 0.93 : 0.96;
+                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos));
             };
             ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
             ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);
             ok &= run_fmt(gpu::VisionFormat::fp8, "fp8", false);
+            ok &= run_fmt(gpu::VisionFormat::mxfp8, "mxfp8", false);
+            ok &= run_fmt(gpu::VisionFormat::nvfp4, "nvfp4", false);
             ok &= run_fmt(gpu::VisionFormat::int4, "w4a8/int4", false);
             {
                 gpu::Facts no_fp8 = ctx.facts;

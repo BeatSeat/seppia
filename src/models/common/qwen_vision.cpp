@@ -1,10 +1,10 @@
-#include "models/qwen4/vision.h"
+#include "models/common/qwen_vision.h"
 
-#include "core/cuda_check.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -21,15 +21,45 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::models::qwen4 {
+namespace seppia::models::qwen_vision {
 namespace {
 
 namespace vh = vision_host;
+namespace vk = qwen_vk;
 
-constexpr const char* k_log_pfx = "qwen4 vision weights";
+constexpr const char* k_log_pfx = "qwen vision weights";
 
-int group_size_for(gpu::VisionFormat fmt) noexcept {
-    return fmt == gpu::VisionFormat::int4 ? vk::k_int4_group : vk::k_weight_group;
+bool fmt_has_group_scales(gpu::VisionFormat fmt) noexcept {
+    return fmt == gpu::VisionFormat::int8 || fmt == gpu::VisionFormat::int4 ||
+           fmt == gpu::VisionFormat::mxfp8 || fmt == gpu::VisionFormat::nvfp4;
+}
+
+bool fmt_has_row_scales(gpu::VisionFormat fmt) noexcept {
+    return fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::mxfp8 ||
+           fmt == gpu::VisionFormat::nvfp4 || fmt == gpu::VisionFormat::int4;
+}
+
+bool fmt_has_inv_row_scales(gpu::VisionFormat fmt) noexcept {
+    return fmt == gpu::VisionFormat::mxfp8 || fmt == gpu::VisionFormat::nvfp4 ||
+           fmt == gpu::VisionFormat::int4;
+}
+
+std::size_t group_scale_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
+    if (fmt == gpu::VisionFormat::int8) return rows * (cols / vk::k_weight_group) * sizeof(float);
+    if (fmt == gpu::VisionFormat::int4) return rows * (cols / vk::k_int4_group) * sizeof(float);
+    if (fmt == gpu::VisionFormat::mxfp8) return rows * (cols / vk::k_mxfp8_group);
+    if (fmt == gpu::VisionFormat::nvfp4) return rows * (cols / vk::k_nvfp4_group);
+    return 0;
+}
+
+void validate_config(const QwenVisionConfig& cfg) {
+    SEPPIA_CHECK(cfg.layers == vk::k_layers && cfg.hidden == vk::k_hidden &&
+                     cfg.heads == vk::k_heads && cfg.head_dim == vk::k_head_dim &&
+                     cfg.patch_px == vk::k_patch_px &&
+                     cfg.merge_size * cfg.patch_px == vk::k_tile_px &&
+                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden == vk::k_llm_hidden &&
+                     cfg.pos_grid == vk::k_pos_grid,
+                 "qwen vision: unsupported vision geometry");
 }
 
 void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
@@ -38,20 +68,21 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
     auto* out = reinterpret_cast<uint16_t*>(dst);
     if (const auto* t0 = b.find("v.patch_embd.weight")) {
         const std::vector<float> w0 = b.read_f32(t0->name);
-        SEPPIA_CHECK(w0.size() == k_elems, "qwen4 vision: v.patch_embd.weight numel mismatch");
+        SEPPIA_CHECK(w0.size() == k_elems, "qwen vision: v.patch_embd.weight numel mismatch");
         if (const auto* t1 = b.find("v.patch_embd.weight.1")) {
             const std::vector<float> w1 = b.read_f32(t1->name);
-            SEPPIA_CHECK(w1.size() == k_elems, "qwen4 vision: v.patch_embd.weight.1 numel mismatch");
+            SEPPIA_CHECK(w1.size() == k_elems, "qwen vision: v.patch_embd.weight.1 numel mismatch");
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i] + w1[i]);
         } else {
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i]);
         }
         return;
     }
-    const auto& st = vh::require_first(b, {"model.visual.patch_embed.proj.weight"}, k_log_pfx);
+    const auto& st = vh::require_first(
+        b, {"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"}, k_log_pfx);
     const std::vector<float> w = b.read_f32(st.name);
     SEPPIA_CHECK(w.size() == 2 * k_elems,
-                 "qwen4 vision: patch_embed.proj.weight temporal numel mismatch");
+                 "qwen vision: patch_embed.proj.weight temporal numel mismatch");
     constexpr std::size_t k_hw = static_cast<std::size_t>(vk::k_patch_px) * vk::k_patch_px;
     for (std::size_t o = 0; o < static_cast<std::size_t>(vk::k_hidden); ++o) {
         for (std::size_t c = 0; c < 3; ++c) {
@@ -66,9 +97,9 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
 }
 
 void plan_weight_offsets(VisionWeights& w) noexcept {
-    const bool has_scales = (w.format != gpu::VisionFormat::bf16);
-    const bool has_row_scales = (w.format == gpu::VisionFormat::int4);
-    const std::size_t grp = static_cast<std::size_t>(group_size_for(w.format));
+    const bool has_scales = fmt_has_group_scales(w.format);
+    const bool has_row_scales = fmt_has_row_scales(w.format);
+    const bool has_inv_row_scales = fmt_has_inv_row_scales(w.format);
     constexpr std::size_t k_h = vk::k_hidden;
 
     {
@@ -77,14 +108,15 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
         w.prologue.patch_b = vh::alloc_off(b, k_h * sizeof(float));
         w.prologue.pos = vh::alloc_off(
             b, static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * k_h * sizeof(float));
+        w.prologue.inv_freq = vh::alloc_off(b, vk::k_rope_freqs * sizeof(float));
         w.prologue_bytes = b.used_bytes(vh::k_align_bytes);
     }
     auto plan_mat_fields = [&](Bump& b, std::size_t rows, std::size_t cols, std::size_t& mw,
                                std::size_t& ms, std::size_t& mrs, std::size_t& mirs) {
         mw = vh::alloc_off(b, vh::matrix_bytes(rows, cols, w.format));
-        ms = has_scales ? vh::alloc_off(b, rows * (cols / grp) * sizeof(float)) : 0;
+        ms = has_scales ? vh::alloc_off(b, group_scale_bytes(rows, cols, w.format)) : 0;
         mrs = has_row_scales ? vh::alloc_off(b, rows * sizeof(float)) : 0;
-        mirs = has_row_scales ? vh::alloc_off(b, rows * sizeof(float)) : 0;
+        mirs = has_inv_row_scales ? vh::alloc_off(b, rows * sizeof(float)) : 0;
     };
     {
         Bump b = Bump::measure();
@@ -130,26 +162,39 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
     w.total_bytes = total.used_bytes(vh::k_align_bytes);
 }
 
+std::string detect_hf_visual_prefix(const checkpoint::Bundle& bundle) {
+    if (bundle.contains("model.visual.merger.linear_fc2.weight") ||
+        bundle.contains("model.visual.patch_embed.proj.weight")) {
+        return "model.visual.";
+    }
+    return "visual.";
+}
+
 VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt,
-                                  bool allow_resident, Stream stream) {
+                                  bool allow_resident, Stream stream,
+                                  const QwenVisionConfig& cfg) {
+    validate_config(cfg);
     SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
-                 "qwen4 vision weights: format must be resolved before loading");
+                 "qwen vision weights: format must be resolved before loading");
     const checkpoint::Bundle bundle(path);
+    const std::string vp = detect_hf_visual_prefix(bundle);
 
     VisionWeights w{};
     w.format = fmt;
+    w.config = cfg;
     for (int i = 0; i < vk::k_rope_freqs; ++i) {
         w.inv_freq[static_cast<std::size_t>(i)] = static_cast<float>(
-            1.0 / std::pow(static_cast<double>(vk::k_rope_theta),
+            1.0 / std::pow(static_cast<double>(cfg.rope_theta),
                            static_cast<double>(2 * i) / static_cast<double>(vk::k_head_dim / 2)));
     }
     plan_weight_offsets(w);
 
     std::byte* base = w.storage.alloc_host(
-        w.total_bytes, "qwen4 vision: host weights fell back to pageable", true);
+        w.total_bytes, "qwen vision: host weights fell back to pageable", true);
 
-    const bool has_scales = (w.format != gpu::VisionFormat::bf16);
-    const bool has_row_scales = (w.format == gpu::VisionFormat::int4);
+    const bool has_scales = fmt_has_group_scales(w.format);
+    const bool has_row_scales = fmt_has_row_scales(w.format);
+    const bool has_inv_row_scales = fmt_has_inv_row_scales(w.format);
     constexpr std::size_t k_h = vk::k_hidden;
 
     auto put_vec = [&](std::byte* dst, std::size_t off,
@@ -164,20 +209,20 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
             return en ? reinterpret_cast<float*>(dst + off) : nullptr;
         };
         vh::pack_matrix(bundle, names, sr, sc, dr, dc, w.format, dst + ow, fptr(os, has_scales),
-                        fptr(ors, has_row_scales), fptr(oirs, has_row_scales), k_log_pfx);
+                        fptr(ors, has_row_scales), fptr(oirs, has_inv_row_scales), k_log_pfx);
     };
 
     std::byte* pb = base + w.prologue_off;
     pack_patch_embed(bundle, pb + w.prologue.patch_w);
-    put_vec(pb, w.prologue.patch_b, {"model.visual.patch_embed.proj.bias", "v.patch_embd.bias"},
-            k_h, k_h);
+    put_vec(pb, w.prologue.patch_b, {vp + "patch_embed.proj.bias", "v.patch_embd.bias"}, k_h, k_h);
     const std::size_t pos_elems = static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * k_h;
-    put_vec(pb, w.prologue.pos, {"model.visual.pos_embed.weight", "v.position_embd.weight"},
-            pos_elems, pos_elems);
+    put_vec(pb, w.prologue.pos, {vp + "pos_embed.weight", "v.position_embd.weight"}, pos_elems,
+            pos_elems);
+    std::memcpy(pb + w.prologue.inv_freq, w.inv_freq.data(), w.inv_freq.size() * sizeof(float));
 
     auto load_layer = [&](int i) {
         std::byte* lb = base + w.layers_off + static_cast<std::size_t>(i) * w.layer_stride_bytes;
-        const std::string sp = "model.visual.blocks." + std::to_string(i) + ".";
+        const std::string sp = vp + "blocks." + std::to_string(i) + ".";
         const std::string gp = "v.blk." + std::to_string(i) + ".";
         put_vec(lb, w.layer.ln1_w, {sp + "norm1.weight", gp + "ln1.weight"}, k_h, k_h);
         put_vec(lb, w.layer.ln1_b, {sp + "norm1.bias", gp + "ln1.bias"}, k_h, k_h);
@@ -203,23 +248,20 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 
     auto load_epilogue = [&]() {
         std::byte* eb = base + w.epilogue_off;
-        put_vec(eb, w.epilogue.post_ln_w, {"model.visual.merger.norm.weight", "v.post_ln.weight"},
-                k_h, k_h);
-        put_vec(eb, w.epilogue.post_ln_b, {"model.visual.merger.norm.bias", "v.post_ln.bias"}, k_h,
+        put_vec(eb, w.epilogue.post_ln_w, {vp + "merger.norm.weight", "v.post_ln.weight"}, k_h,
                 k_h);
-        put_mat(eb, {"model.visual.merger.linear_fc1.weight", "mm.0.weight"}, vk::k_merged,
-                vk::k_merged, vk::k_merged, vk::k_merged, w.epilogue.proj_in,
-                w.epilogue.proj_in_scale, w.epilogue.proj_in_row_scale,
-                w.epilogue.proj_in_inv_row_scale);
-        put_vec(eb, w.epilogue.proj_in_bias,
-                {"model.visual.merger.linear_fc1.bias", "mm.0.bias"}, vk::k_merged, vk::k_merged);
-        put_mat(eb, {"model.visual.merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
+        put_vec(eb, w.epilogue.post_ln_b, {vp + "merger.norm.bias", "v.post_ln.bias"}, k_h, k_h);
+        put_mat(eb, {vp + "merger.linear_fc1.weight", "mm.0.weight"}, vk::k_merged, vk::k_merged,
+                vk::k_merged, vk::k_merged, w.epilogue.proj_in, w.epilogue.proj_in_scale,
+                w.epilogue.proj_in_row_scale, w.epilogue.proj_in_inv_row_scale);
+        put_vec(eb, w.epilogue.proj_in_bias, {vp + "merger.linear_fc1.bias", "mm.0.bias"},
+                vk::k_merged, vk::k_merged);
+        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
                 vk::k_merged, vk::k_llm_hidden, vk::k_merged, w.epilogue.proj_out,
                 w.epilogue.proj_out_scale, w.epilogue.proj_out_row_scale,
                 w.epilogue.proj_out_inv_row_scale);
-        put_vec(eb, w.epilogue.proj_out_bias,
-                {"model.visual.merger.linear_fc2.bias", "mm.2.bias"}, vk::k_llm_hidden,
-                vk::k_llm_hidden);
+        put_vec(eb, w.epilogue.proj_out_bias, {vp + "merger.linear_fc2.bias", "mm.2.bias"},
+                vk::k_llm_hidden, vk::k_llm_hidden);
     };
 
     vh::run_parallel_load(vk::k_layers, load_layer, load_epilogue);
@@ -264,12 +306,13 @@ std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::
     return std::nullopt;
 }
 
-}
+}  // namespace
 
 bool has_vision_weights(const std::filesystem::path& path) {
     if (path.empty() || !std::filesystem::exists(path)) return false;
     const checkpoint::Bundle b(path);
-    return vh::find_first(b, {"model.visual.merger.linear_fc2.weight", "mm.2.weight"}) != nullptr;
+    return vh::find_first(b, {"model.visual.merger.linear_fc2.weight",
+                              "visual.merger.linear_fc2.weight", "mm.2.weight"}) != nullptr;
 }
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
@@ -290,17 +333,20 @@ std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
                              const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                             bool allow_resident)
+                             bool allow_resident, QwenVisionConfig cfg)
     : stream_(stream),
       facts_(facts),
       paths_(paths),
       weights_(load_vision_weights(
-          path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt,
-          allow_resident, stream)) {}
+          path,
+          fmt == gpu::VisionFormat::auto_pick
+              ? (facts.has_fp8 ? gpu::VisionFormat::fp8 : gpu::VisionFormat::int8)
+              : fmt,
+          allow_resident, stream, cfg)) {}
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
-                 "qwen4::VisionEncoder::encode: invalid image");
+                 "qwen_vision::VisionEncoder::encode: invalid image");
     const auto t0 = std::chrono::steady_clock::now();
     const VisionWeights& w = weights_;
     const int rows = math::ceil_div(height_px, vk::k_tile_px);
@@ -311,18 +357,37 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     const int tiles_padded = padded_tokens(n_tiles);
     const int ck = std::min(sp, vk::k_token_chunk);
     const int merge_ck = std::min(tiles_padded, vk::k_token_chunk / 4);
-    const bool has_scales = (w.format != gpu::VisionFormat::bf16);
-    const bool has_row_scales = (w.format == gpu::VisionFormat::int4);
+    const bool has_scales = fmt_has_group_scales(w.format);
+    const bool has_row_scales = fmt_has_row_scales(w.format);
+    const bool has_inv_row_scales = fmt_has_inv_row_scales(w.format);
     const bool use_fp8 = has_row_scales && facts_.has_fp8;
+    const bool need_w_scratch =
+        (w.format != gpu::VisionFormat::bf16) &&
+        !(w.format == gpu::VisionFormat::fp8 && facts_.has_fp8);
     const bool resident = w.is_resident();
     const std::size_t stage_bytes =
         resident ? 0 : std::max(std::size_t{2} * w.layer_stride_bytes, w.epilogue_bytes);
+
+    const std::size_t rgb_bytes = static_cast<std::size_t>(height_px) * width_px * 3;
+    const uint8_t* rgb_src = rgb;
+    if (rgb_stage_.bytes() < rgb_bytes) {
+        if (auto pinned = cuda::try_pin(rgb_bytes)) rgb_stage_ = std::move(*pinned);
+    }
+    if (rgb_stage_.bytes() >= rgb_bytes) {
+        std::memcpy(rgb_stage_.data(), rgb, rgb_bytes);
+        rgb_src = reinterpret_cast<const uint8_t*>(rgb_stage_.data());
+    }
 
     cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * vk::k_llm_hidden *
                            sizeof(uint16_t));
 
     auto run_pass = [&](nn::Ctx& c) {
-        auto inv_freq = c.alloc<float>(1, vk::k_rope_freqs);
+        auto inv_freq_buf = resident ? nn::Tensor<float>{} : c.alloc<float>(1, vk::k_rope_freqs);
+        const float* inv_freq_ptr =
+            resident
+                ? reinterpret_cast<const float*>(w.storage.resident_base() + w.prologue_off +
+                                                 w.prologue.inv_freq)
+                : inv_freq_buf.data;
         auto h = c.alloc<float>(sp, vk::k_hidden);
         auto stage = resident ? nn::Workspace{} : c.alloc_ws(stage_bytes);
         auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
@@ -332,7 +397,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
             static_cast<std::size_t>(merge_ck) * vk::k_merged,
         });
         auto gemm_f32 = c.alloc<float>(1, static_cast<int>(gemm_elems));
-        auto w_bf16 = has_scales
+        auto w_bf16 = need_w_scratch
                           ? c.alloc<uint16_t>(vk::k_merged, vk::k_merged)
                           : nn::Tensor<uint16_t>{};
 
@@ -351,18 +416,19 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
             auto pixels = c.alloc<uint8_t>(height_px, width_px * 3);
             auto patches_bf16 = c.alloc<uint16_t>(sp, vk::k_patch_dim);
             if (!c.is_measuring()) {
-                CUDA_CHECK(cudaMemcpyAsync(inv_freq.data, w.inv_freq.data(),
-                                           w.inv_freq.size() * sizeof(float),
-                                           cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb,
-                                           static_cast<std::size_t>(height_px) * width_px * 3,
-                                           cudaMemcpyHostToDevice, c.stream));
+                CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb_src, rgb_bytes, cudaMemcpyHostToDevice,
+                                           c.stream));
                 streamer_.begin_prologue_and_layer0(w.storage, slots[1], slots[0], w.prologue_off,
                                                     w.prologue_bytes, w.layers_off,
                                                     w.layer_stride_bytes, c.stream);
 
                 const std::byte* pb =
                     resident ? (w.storage.resident_base() + w.prologue_off) : slots[1];
+                if (!resident) {
+                    CUDA_CHECK(cudaMemcpyAsync(inv_freq_buf.data, pb + w.prologue.inv_freq,
+                                               vk::k_rope_freqs * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                }
                 const auto* patch_w = reinterpret_cast<const uint16_t*>(pb + w.prologue.patch_w);
                 const auto* patch_b = reinterpret_cast<const float*>(pb + w.prologue.patch_b);
                 const auto* pos = reinterpret_cast<const float*>(pb + w.prologue.pos);
@@ -383,6 +449,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
             auto x_fp8 = use_fp8 ? c.alloc<uint8_t>(ck, vk::k_mlp_dim_pad) : nn::Tensor<uint8_t>{};
             auto x_scale = use_fp8 ? c.alloc<float>(ck, 1) : nn::Tensor<float>{};
             auto qkv = c.alloc<uint16_t>(3 * vk::k_heads * sp, vk::k_head_dim_pad);
+            auto attn_bf16 = c.alloc<uint16_t>(sp, vk::k_hidden);
             auto act_bf16 = c.alloc<uint16_t>(ck, vk::k_mlp_dim_pad);
             if (!c.is_measuring()) {
                 uint16_t* q = qkv.data;
@@ -404,36 +471,35 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                         lb + w.layer.wqkv,
                         fptr(w.layer.wqkv_scale, has_scales),
                         fptr(w.layer.wqkv_row_scale, has_row_scales),
-                        fptr(w.layer.wqkv_inv_row_scale, has_row_scales),
+                        fptr(w.layer.wqkv_inv_row_scale, has_inv_row_scales),
                         reinterpret_cast<const float*>(lb + w.layer.bqkv),
                         lb + w.layer.wo,
                         fptr(w.layer.wo_scale, has_scales),
                         fptr(w.layer.wo_row_scale, has_row_scales),
-                        fptr(w.layer.wo_inv_row_scale, has_row_scales),
+                        fptr(w.layer.wo_inv_row_scale, has_inv_row_scales),
                         reinterpret_cast<const float*>(lb + w.layer.bo),
-                        inv_freq.data,
+                        inv_freq_ptr,
                     };
                     vk::AttentionScratch as{xb_bf16.data, x_fp8.data, x_scale.data, w_bf16.data,
                                             gemm_f32.data, q, k, v};
-                    vk::attention_block(h.data, rows, cols, sp, w.format, aw, as, blas, c.stream);
-
                     vk::MlpWeights mw{
                         reinterpret_cast<const float*>(lb + w.layer.ln2_w),
                         reinterpret_cast<const float*>(lb + w.layer.ln2_b),
                         lb + w.layer.fc,
                         fptr(w.layer.fc_scale, has_scales),
                         fptr(w.layer.fc_row_scale, has_row_scales),
-                        fptr(w.layer.fc_inv_row_scale, has_row_scales),
+                        fptr(w.layer.fc_inv_row_scale, has_inv_row_scales),
                         reinterpret_cast<const float*>(lb + w.layer.bfc),
                         lb + w.layer.proj,
                         fptr(w.layer.proj_scale, has_scales),
                         fptr(w.layer.proj_row_scale, has_row_scales),
-                        fptr(w.layer.proj_inv_row_scale, has_row_scales),
+                        fptr(w.layer.proj_inv_row_scale, has_inv_row_scales),
                         reinterpret_cast<const float*>(lb + w.layer.bproj),
                     };
                     vk::MlpScratch ms{xb_bf16.data, x_fp8.data, x_scale.data, w_bf16.data,
                                       gemm_f32.data, act_bf16.data};
-                    vk::mlp_block(h.data, sp, w.format, mw, ms, blas, c.stream);
+                    vk::layer_block(h.data, rows, cols, sp, w.format, aw, mw, as, ms,
+                                    attn_bf16.data, blas, c.stream);
 
                     streamer_.release_layer(w.storage, i, c.stream);
                 }
@@ -460,12 +526,12 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                     eb + w.epilogue.proj_in,
                     fptr(w.epilogue.proj_in_scale, has_scales),
                     fptr(w.epilogue.proj_in_row_scale, has_row_scales),
-                    fptr(w.epilogue.proj_in_inv_row_scale, has_row_scales),
+                    fptr(w.epilogue.proj_in_inv_row_scale, has_inv_row_scales),
                     reinterpret_cast<const float*>(eb + w.epilogue.proj_in_bias),
                     eb + w.epilogue.proj_out,
                     fptr(w.epilogue.proj_out_scale, has_scales),
                     fptr(w.epilogue.proj_out_row_scale, has_row_scales),
-                    fptr(w.epilogue.proj_out_inv_row_scale, has_row_scales),
+                    fptr(w.epilogue.proj_out_inv_row_scale, has_inv_row_scales),
                     reinterpret_cast<const float*>(eb + w.epilogue.proj_out_bias),
                 };
                 vk::MergeScratch mgs{in_bf16.data, x_fp8.data, x_scale.data, w_bf16.data,
@@ -479,8 +545,19 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
 
     nn::Ctx m = nn::Ctx::measure();
     run_pass(m);
-    cuda::DeviceBuffer work(m.total_bytes());
-    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
+    cuda::DeviceBuffer local_work;
+    void* work_ptr = nullptr;
+    std::size_t work_bytes = 0;
+    if (resident) {
+        if (work_.bytes() < m.total_bytes()) work_ = cuda::DeviceBuffer(m.total_bytes());
+        work_ptr = work_.data();
+        work_bytes = work_.bytes();
+    } else {
+        local_work = cuda::DeviceBuffer(m.total_bytes());
+        work_ptr = local_work.data();
+        work_bytes = local_work.bytes();
+    }
+    nn::Ctx c = nn::Ctx::over(work_ptr, work_bytes, stream_);
     run_pass(c);
     cuda::sync_setup(stream_);
     last_encode_ms_ =
@@ -488,4 +565,4 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     return out;
 }
 
-}
+}  // namespace seppia::models::qwen_vision
