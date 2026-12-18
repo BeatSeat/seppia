@@ -433,31 +433,43 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int page_tokens = kv_pool_.config().page_tokens;
     KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-    const bool radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
-    ReuseMode reuse = (!radix_tier_hit && match.reused_tokens > 0)
-                          ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
-                          : ReuseMode::none;
+    bool radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
 
+    const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
     std::optional<tier::PrefixMatch> tier_hit;
-    if (radix_tier_hit && store_ != nullptr && ops_.restore_pages != nullptr &&
+    if (store_ != nullptr && ops_.restore_pages != nullptr &&
         cfg_.cache_isolation != tier::CacheIsolation::off) {
-        tier::Location loc =
-            store_->kind() == tier::Kind::disk ? tier::Location::disk : tier::Location::host_ram;
-        if (const auto meta = store_->meta(match.tier_store_id)) loc = meta->resident;
-        tier_hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens, loc};
-    } else if (store_ != nullptr && ops_.restore_pages != nullptr &&
-               cfg_.cache_isolation != tier::CacheIsolation::off) {
-        const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
-        const int min_toks = std::max(cfg_.min_park_tokens, match.reused_tokens + 1);
-        const auto fallback =
-            store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
-        if (fallback.has_value() &&
-            fallback->matched_tokens < static_cast<int>(full_tokens.size())) {
-            tier_hit = fallback;
+        while (radix_tier_hit) {
+            if (const auto meta = store_->meta(match.tier_store_id)) {
+                tier_hit =
+                    tier::PrefixMatch{match.tier_store_id, match.reused_tokens, meta->resident};
+                break;
+            }
+            kv_pool_.detach_tier_entry(match.tier_store_id);
+            match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
+            radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
+        }
+        if (!tier_hit) {
+            const int l1_toks = radix_tier_hit ? 0 : match.reused_tokens;
+            const int min_toks = std::max(kv_pool_.config().min_prefix_align_tokens, l1_toks + 1);
+            const auto fallback =
+                store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
+            if (fallback.has_value() &&
+                fallback->matched_tokens < static_cast<int>(full_tokens.size()) &&
+                (fallback->matched_tokens % page_tokens) == 0) {
+                tier_hit = fallback;
+                (void)kv_pool_.attach_tier_entry(
+                    std::span<const int32_t>(full_tokens.data(),
+                                             static_cast<std::size_t>(fallback->matched_tokens)),
+                    req->image_digests, req->tenant_ns, fallback->id);
+            }
         }
     }
 
     const int l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
+    ReuseMode reuse = (!radix_tier_hit && match.reused_tokens > 0)
+                          ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
+                          : ReuseMode::none;
     const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
     const int initial_extra_pages =
@@ -500,6 +512,18 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             start_pos = tier_hit->matched_tokens;
             reuse = ReuseMode::parked;
             reuse_location = tier_hit->resident;
+            if (tier_hit->resident == tier::Location::disk &&
+                store_->kind() == tier::Kind::host_and_disk) {
+                const std::span<const int32_t> restored_prefix(
+                    full_tokens.data(), static_cast<std::size_t>(start_pos));
+                if (const auto promoted = store_->find_prefix(
+                        restored_prefix, start_pos, eff_tenant, req->image_digests);
+                    promoted.has_value() && promoted->matched_tokens == start_pos &&
+                    promoted->resident == tier::Location::host_ram) {
+                    (void)kv_pool_.attach_tier_entry(restored_prefix, req->image_digests,
+                                                     req->tenant_ns, promoted->id);
+                }
+            }
         } else {
             kv_pool_.detach_tier_entry(tier_hit->id);
             kv_pool_.trim_tail_pages(slot_id, 0);

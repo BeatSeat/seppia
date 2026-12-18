@@ -32,7 +32,9 @@ uint64_t park_entry_key_hash(const tier::Entry& entry) noexcept {
 
 void Loop::reload_tier_index() {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return;
-    for (const auto& m : store_->list_entries()) {
+    const auto entries = store_->list_entries();
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        const auto& m = *it;
         if (!m || m->id == 0 || m->entry.tokens.empty()) continue;
         (void)kv_pool_.attach_tier_entry(m->entry.tokens, m->entry.image_digests,
                                          m->entry.tenant_ns, m->id);

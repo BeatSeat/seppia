@@ -230,6 +230,8 @@ int serve(int argc, char** argv) {
     try {
         Options base_options = build_engine_options(ap, f.engine);
         if (f.zdr) {
+            base_options.tier.host_mode = tier::HostMode::disabled;
+            base_options.tier.host_budget_bytes = 0;
             base_options.tier.disk_dir.reset();
             base_options.tier.disk_budget_bytes.reset();
             base_options.cache_isolation = tier::CacheIsolation::off;

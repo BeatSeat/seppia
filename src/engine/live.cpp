@@ -392,7 +392,9 @@ class LiveEngine final : public Engine {
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
             tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
         }
-        store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
+        if (resolved.options.cache_isolation != tier::CacheIsolation::off) {
+            store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
+        }
 
         engine::LoopConfig loop_cfg{};
         loop_cfg.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
