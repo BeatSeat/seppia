@@ -45,6 +45,8 @@ static_assert(GqaSparseGroupedSmem<false>::k_bytes <= 33792);
 static_assert(GqaSparseGroupedSmem<true>::k_bytes <= 28672);
 static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes == 4096 * sizeof(uint32_t));
 static_assert(GqaSparseGroupedSmem<false>::k_tile_bytes == k_pf_nw * 2 * k_gqa_d * sizeof(float));
+static_assert(GqaSparseGroupedSmem<false>::k_ulist_bytes ==
+              k_pf_nw * k_qsa_grouped_max_top_blocks * sizeof(uint32_t));
 
 inline constexpr int k_pf_u8_nw = 8;
 inline constexpr int k_pf_u8_nt = k_pf_u8_nw * 32;
@@ -476,8 +478,7 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
 __device__ __forceinline__ int resolve_grouped_tok(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -501,13 +502,7 @@ __device__ __forceinline__ int resolve_grouped_tok(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 // 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
@@ -528,9 +523,8 @@ __device__ __forceinline__ int swz_u8_64(int row, int chunk) {
 template <int MaxBmBlocks, int MaxUnique>
 __device__ __forceinline__ int build_sparse_u8_union_list(
     uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,
-    const int32_t* __restrict__ selected_blocks, const int32_t* __restrict__ remapped_blocks,
-    int qi_offset, int qi_base, int n_q, int kv_len, int top_blocks, int cr_shift, int cr_mask,
-    int tid, int warp, int lane) {
+    const int32_t* __restrict__ selected_blocks, int qi_base, int n_q, int kv_len, int top_blocks,
+    int cr_shift, int cr_mask, int tid, int warp, int lane) {
     const int max_bm_blks = min(MaxBmBlocks, ((kv_len + cr_mask) >> cr_shift) + 1);
     const int n_words = (max_bm_blks + 3) >> 2;
     for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
@@ -538,11 +532,8 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     __syncthreads();
 
     if (warp < n_q) {
-        const int qi = qi_base + warp;
         const int32_t* const row =
-            (remapped_blocks != nullptr)
-                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
-                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
+            selected_blocks + static_cast<std::size_t>(qi_base + warp) * top_blocks;
         const uint32_t bit = 1u << warp;
         for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
             const int blk = row[b_ord];
@@ -600,32 +591,34 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     if (n_unique < 2 * b_per_sub) return n_unique;
 
     // Group by half-CTA mask (both first -> locks softmax max early; lo4/hi4 interleaved by sub).
+    const auto bucket_of = [](uint32_t entry) {
+        return ((entry & 0xF0u) == 0u) ? 1 : (((entry & 0x0Fu) == 0u) ? 2 : 0);
+    };
     if (tid < 3) s_bkt[tid] = 0u;
     __syncthreads();
-    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
-        const uint32_t m = u_list[i] & 0xFFu;
-        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
-        atomicAdd(&s_bkt[cls], 1u);
-    }
+    for (int i = tid; i < n_unique; i += k_pf_u8_nt) atomicAdd(&s_bkt[bucket_of(u_list[i])], 1u);
     __syncthreads();
     const int n_both = static_cast<int>(s_bkt[0]);
     const int n_lo = static_cast<int>(s_bkt[1]);
     const int n_hi = static_cast<int>(s_bkt[2]);
     if (n_lo + n_hi < 2 * b_per_sub) return n_unique;
 
-    if (tid == 0) {
-        s_bkt[3] = 0u;
-        s_bkt[4] = static_cast<uint32_t>(n_both);
-        s_bkt[5] = static_cast<uint32_t>(n_both + n_lo);
-    }
-    __syncthreads();
     uint32_t* const tmp = bitmap;
-    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
-        const uint32_t e = u_list[i];
-        const uint32_t m = e & 0xFFu;
-        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
-        const uint32_t dst = atomicAdd(&s_bkt[3 + cls], 1u);
-        tmp[dst] = e;
+    // One warp ranks the list by ballot: an atomicAdd scatter orders each bucket by a race.
+    if (warp == 0) {
+        uint32_t pos[3] = {0u, static_cast<uint32_t>(n_both), static_cast<uint32_t>(n_both + n_lo)};
+        const uint32_t lower_lanes = (1u << lane) - 1u;
+        for (int base = 0; base < n_unique; base += 32) {
+            const bool is_listed = base + lane < n_unique;
+            const uint32_t entry = is_listed ? u_list[base + lane] : 0u;
+            const int bucket = is_listed ? bucket_of(entry) : -1;
+#pragma unroll
+            for (int b = 0; b < 3; ++b) {
+                const uint32_t bal = __ballot_sync(0xFFFFFFFFu, bucket == b);
+                if (bucket == b) tmp[pos[b] + __popc(bal & lower_lanes)] = entry;
+                pos[b] += __popc(bal);
+            }
+        }
     }
     __syncthreads();
 
@@ -676,8 +669,7 @@ template <int KvTile = k_pf_u8_kv_tile>
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -701,13 +693,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 template <class Tag, bool IsV, class ResolveFn>
@@ -755,8 +741,7 @@ void launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(const GqaPrefill& args, int
 void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const uint16_t* k_bf16,
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
-                                                float scale_log2e, const int32_t* d_remap,
-                                                const int32_t* d_b2s, int g_offset,
+                                                float scale_log2e, int g_offset,
                                                 cudaStream_t stream);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
