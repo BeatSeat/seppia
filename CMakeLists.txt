@@ -938,6 +938,16 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu_profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu_memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
+  if(SEPPIA_ENABLE_CUDA)
+    set(_seppia_rm_models_common seppia_models_common)
+  else()
+    set(_seppia_rm_models_common seppia_models_common_host)
+  endif()
+  seppia_add_test(cpu release_matrix tests/cpu/release_matrix.cpp
+    seppia_gpu_host seppia_engine_host ${_seppia_rm_models_common}
+    seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
+    seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+    seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu expert_tier_policy tests/cpu/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_moe_host tests/cpu/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu kv_math tests/cpu/kv_math.cpp seppia_gpu_host)
@@ -1129,8 +1139,14 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_nemochonk_gdp tests/l0/kernels_nemochonk_gdp.cpp seppia_model_nemochonk seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_vision tests/l0/kernels_nemochonk_vision.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 nemochonk_step_graph_and_mtp_rollback tests/l0/nemochonk_step_graph_and_mtp_rollback.cpp seppia_model_nemochonk seppia_gpu_cuda)
+    seppia_add_test(l0 kv_all12_matrix tests/l0/kv_all12_matrix.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host)
 
     set_tests_properties(
+      kv_all12_matrix
+      quant_all_loaders
+      lora_quant_and_steering
       residency_and_graph_parity
       core_load_plan_gpu
       nn_primitives
