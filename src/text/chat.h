@@ -34,6 +34,13 @@ enum class ChatFraming : uint8_t {
 enum class EffortPolicy : uint8_t {
     passthrough = 0,
     quantized_four_tier,
+    three_tier_lhm,
+};
+
+enum class ToolFraming : uint8_t {
+    structured_channel = 0,
+    inline_xml = 1,
+    control_token_json = 2,
 };
 
 struct TagToolSpec {
@@ -65,6 +72,7 @@ struct ChatDialect {
     bool add_generation_prompt = false;
     bool normalize_content_parts = false;
     bool trim_stream_text = false;
+    bool strip_leading_newline_after_think = false;
 
     std::string_view probe_token;
     std::string_view probe_token_alt;
@@ -89,7 +97,11 @@ struct ChatDialect {
     std::string_view image_placeholder;
     int32_t fallback_image_placeholder_id = -1;
     std::string_view fallback_template{};
+    std::array<std::string_view, 2> required_template_tokens{};
     TagToolSpec tag_tools{};
+    ToolFraming tool_framing = ToolFraming::structured_channel;
+    std::string_view tool_args_sep{};
+    std::string_view tool_call_id_sep{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -185,7 +197,20 @@ class StreamParser {
   private:
     friend class ChatFormat;
     enum class State { outside, header, body };
-    enum class Kind { none, thinking, text, tool_json, tool_xml };
+    enum class Kind { none, thinking, text, tool_json, tool_xml, tool_token_json };
+
+    struct TokenJsonState {
+        enum class Phase : uint8_t { name, call_id, args, between_calls };
+        Phase phase = Phase::name;
+        int index = 0;
+        std::string id;
+        std::string name;
+        bool announced = false;
+        int brace_depth = 0;
+        bool in_string = false;
+        bool escape = false;
+        bool args_started = false;
+    };
 
     struct ToolState {
         int index = 0;
@@ -245,6 +270,10 @@ class StreamParser {
     void emit_param(std::string_view value, std::vector<Delta>& out);
     void close_function(std::vector<Delta>& out);
     void close_raw(std::string_view body, std::vector<Delta>& out);
+    void announce_token_json_tool(std::vector<Delta>& out);
+    void emit_token_json_args(std::string_view args, std::vector<Delta>& out);
+    void push_token_json(std::string_view text, std::vector<Delta>& out);
+    void close_token_json(std::vector<Delta>& out);
 
     std::shared_ptr<const detail::FormatData> fmt_;
     std::vector<std::string> stop_;
@@ -255,6 +284,7 @@ class StreamParser {
     bool parse_think_tags_ = false;
     bool parallel_tool_calls_ = true;
     bool in_think_tag_ = false;
+    bool strip_post_think_newline_ = false;
     State state_ = State::outside;
     std::vector<int32_t> header_ids_;
     std::string header_;
@@ -269,6 +299,7 @@ class StreamParser {
     bool think_tool_probe_ = false;
     std::optional<ToolState> tool_;
     XmlState xml_;
+    TokenJsonState token_json_;
     Trim trim_reasoning_;
     Trim trim_content_;
     std::string reasoning_;
@@ -319,6 +350,9 @@ class ChatFormat {
         std::string_view tool_open;
         std::string_view tool_close;
         TagToolSpec tag_tools{};
+        ToolFraming tool_framing = ToolFraming::structured_channel;
+        std::optional<int32_t> tool_args_sep_token;
+        std::optional<int32_t> tool_call_id_sep_token;
     };
 
     std::vector<int32_t> stop_ids() const;
