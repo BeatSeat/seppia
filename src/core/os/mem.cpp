@@ -596,11 +596,9 @@ void* alloc_host_huge(std::size_t bytes) {
         ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
     }
     void* ptr = reinterpret_cast<void*>(start);
-    // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
-    constexpr std::size_t k_buddy_headroom_bytes = std::size_t{512} << 20;
-    const bool use_huge =
-        mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&
-        free_huge_buddy_bytes() >= mapped + k_buddy_headroom_bytes;
+    // Enable THP only behind a translating GPU IOMMU (DMA/DMA-FQ) when free >=2 MiB buddy
+    // blocks cover the span; identity IOMMU skips THP to avoid defrag=[madvise] stalls.
+    const bool use_huge = has_translating_gpu_iommu() && free_huge_buddy_bytes() >= mapped;
 #ifdef MADV_NOHUGEPAGE
     ::madvise(ptr, mapped, use_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
 #else
