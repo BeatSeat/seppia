@@ -12,6 +12,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -365,6 +367,19 @@ class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
     int suffix_max_tokens_ = draft::k_suffix_max_tokens;
     bool stop_d1_enabled_ = true;
 };
+
+inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
+    draft::Proposal p{};
+    p.mode = draft::Mode::greedy_only;
+    p.tokens_dev = tokens_dev;
+    p.max_tokens = count;
+    p.host_count = count;
+    return p;
+}
+
+inline constexpr std::size_t k_stage_conf_off =
+    math::align_up(sizeof(MtpStepStage), std::size_t{64});
+inline constexpr std::size_t k_host_conf_off = 2048;
 
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,

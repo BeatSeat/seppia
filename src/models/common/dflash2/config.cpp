@@ -1,4 +1,4 @@
-#include "models/common/dflash2.h"
+#include "models/common/dflash2_config.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -13,14 +13,14 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace seppia::dflash2 {
 namespace {
 
 bool is_dflash2_arch_name(std::string_view arch) noexcept {
-    return arch == "DFlash2DraftModel" || arch == "DFlash2BeamDraftModel" ||
-           arch == "MiniMaxDFlash2DraftModel";
+    return arch.ends_with("DFlash2DraftModel") || arch.ends_with("DFlash2BeamDraftModel");
 }
 
 template <class T>
