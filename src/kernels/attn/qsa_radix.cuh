@@ -14,11 +14,11 @@ inline constexpr int k_topk_hist_bins = 2048;
 inline constexpr int k_topk_par_hist_bins = 4096;
 inline constexpr int k_topk_par_eq_cap = 4096;
 inline constexpr int k_topk_smem_eq_cap = 2048;
-inline constexpr int k_topk_multi_max_m = 16;
+inline constexpr int k_topk_multi_max_m = 128;
 inline constexpr int k_fused_topk_nt = 512;
 inline constexpr int k_fused_topk_nw = k_fused_topk_nt / 32;
 inline constexpr int k_par_max_parts = 128;
-inline constexpr int k_fused_part_min_blocks = 16384;
+inline constexpr int k_fused_part_min_blocks = 4096;
 
 struct alignas(64) ParRowAux {
     uint32_t g_hist[k_topk_par_hist_bins];
