@@ -306,6 +306,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         static_cast<int>(active_req.req->committed_gen.size()) < active_req.req->max_new_tokens &&
         spec_stats.finish != FinishReason::stop) {
         seal_and_sync(active_req);
+        maybe_save_decode_checkpoint(active_req);
         return true;
     }
 
@@ -868,6 +869,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
         if (emit.keep_going) {
             seal_and_sync(active_req);
+            maybe_save_decode_checkpoint(active_req);
             TokenConstraint* const c = active_req.req->sampling.constraint.get();
             const bool has_forced_close = !active_req.req->sampling.logprobs &&
                                           active_req.req->forced_owned.empty() && c != nullptr &&

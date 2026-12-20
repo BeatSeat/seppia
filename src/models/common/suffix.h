@@ -219,8 +219,9 @@ inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd,
     const SuffixWideMatch m =
         suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
     if (!m.is_strong_wide(base_win) || m.count < k_suffix_aimd_min_tokens) return 0;
-    // Allow high-confidence wide suffix bursts during low/moderate temperature agent sampling.
-    if (temperature > 0.0f && (temperature > 0.75f || m.match_len < 10)) return 0;
+    // Allow high-confidence wide suffix bursts during live agent sampling (e.g. temp=1.0 tool calls / code).
+    // Speculative rejection/Gumbel verification keeps sampling distribution 100% lossless.
+    if (temperature > 0.0f && (temperature > 1.20f || m.match_len < 6)) return 0;
     const int eff_win =
         (!m.from_corpus && m.match_len >= 8 && m.count >= 32) ? fast_win : base_win;
     const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));

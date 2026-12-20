@@ -232,6 +232,43 @@ void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
     if (sr.deduplicated_pages > 0) sync_slot_pages(ar.slot_id);
 }
 
+void Loop::maybe_save_decode_checkpoint(ActiveReq& ar) {
+    if (ar.is_prefilling || cfg_.cache_isolation == tier::CacheIsolation::off ||
+        batch_spec_.branch_mode != models::BranchMode::checkpointed ||
+        batch_spec_.checkpoint_slots <= 0) {
+        return;
+    }
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const int kv_tokens = ar.kv_synced_tokens;
+    constexpr int k_decode_ckpt_stride_tokens = 256;
+    if (kv_tokens < page_tokens || (kv_tokens % page_tokens) != 0 ||
+        kv_tokens > static_cast<int>(ar.all_tokens.size()) ||
+        kv_tokens < ar.highest_saved_split + k_decode_ckpt_stride_tokens) {
+        return;
+    }
+    const std::span<const int32_t> prefix(ar.all_tokens.data(),
+                                          static_cast<std::size_t>(kv_tokens));
+    const auto ck =
+        kv_pool_.attach_checkpoint(ar.slot_id, prefix, ar.req->image_digests, false);
+    if (ck.evicted.has_value()) {
+        const uint64_t eff_tenant =
+            cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar.req->tenant_ns : 0ULL;
+        const bool superseded_by_new =
+            ck.evicted->tenant_ns == eff_tenant &&
+            ck.evicted->tokens.size() <= prefix.size() &&
+            std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(), prefix.begin()) &&
+            ck.evicted->image_digests.size() <= ar.req->image_digests.size() &&
+            std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
+                       ar.req->image_digests.begin());
+        if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
+    }
+    if (ck.checkpoint_slot >= 0) {
+        runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                           models::SlotRef{ar.slot_id, models::SlotKind::active});
+        ar.highest_saved_split = std::max(ar.highest_saved_split, kv_tokens);
+    }
+}
+
 void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
     if (!kv::is_sealed(runtime_.kv_format())) return;
     if (ar.seq_tokens < kv::k_seal_distance_tokens) return;
@@ -1451,6 +1488,7 @@ void Loop::step_mixed_batch(std::size_t leader_idx) {
         ar.kv_synced_tokens = std::max(0, ar.seq_tokens - 1);
         if (keep_going) {
             seal_and_sync(ar);
+            maybe_save_decode_checkpoint(ar);
             if (drafter_ != nullptr && ar.seq_tokens > pre_sample_seq) {
                 if (packed_decode[uidx].record_taps) {
                     ar.neural_synced_pos = ar.seq_tokens;
@@ -1517,6 +1555,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
 
     if (allow_seal) {
         seal_and_sync(*ar);
+        maybe_save_decode_checkpoint(*ar);
         if (ar->req->is_warm_only) {
             ar->req->warm_stats.parked = park_active_to_tier(*ar, true);
         }
@@ -1611,13 +1650,19 @@ void Loop::worker_tick() {
     const bool drain_prefill_burst =
         burst_idle_ && prefill_count > 0 &&
         (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
-    const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
-    if (prefill_idx < active_.size() && decode_count > 0 &&
+    const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 3 : 2;
+    const bool short_prefill_mixed = (min_prefill_rem <= cfg_.prefill_chunk_tokens);
+    const bool allow_mixed_this_tick =
+        short_prefill_mixed || (prefill_chunks_since_decode_ == 0);
+    if (prefill_idx < active_.size() && decode_count > 0 && allow_mixed_this_tick &&
         batch_spec_.supports_packed_prefill() && active_[prefill_idx]->req->images.empty()) {
         has_batch_prev_step_end_ = false;
         burst_idle_ = false;
         step_mixed_batch(prefill_idx);
-        prefill_chunks_since_decode_ = 0;
+        // For short single-chunk prefills (tool outputs), keep draining in mixed mode.
+        // For long multi-chunk prefills, alternate with batched speculative decode bursts so
+        // concurrent decoding agents retain DFlash2 + Suffix acceleration (~150+ tok/s vs 14 tok/s).
+        prefill_chunks_since_decode_ = short_prefill_mixed ? 0 : 1;
         return;
     }
     if (prefill_idx < active_.size() &&

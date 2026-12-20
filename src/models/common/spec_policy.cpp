@@ -80,8 +80,8 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
         for (int step_index = 0; step_index < limit_tokens; ++step_index) {
             const float raw_p = std::clamp(slot.step_probs[step_index], 0.0f, 1.0f);
             float cal_p = static_cast<float>(policy.chance_rate(raw_p));
-            if (has_ema && slot.has_neural && !slot.has_suffix) {
-                cal_p = std::clamp(0.55f * cal_p + 0.45f * ema_clamped, 0.02f, 0.98f);
+            if (has_ema && slot.has_neural && !slot.has_suffix && raw_p < 0.75f) {
+                cal_p = std::clamp(0.85f * cal_p + 0.15f * ema_clamped, 0.02f, 0.98f);
             }
             joint_prob *= cal_p;
             if (joint_prob <= 1e-4f) break;
