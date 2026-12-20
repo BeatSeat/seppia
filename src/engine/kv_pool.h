@@ -98,6 +98,8 @@ struct KvSlotSnapshot {
     int32_t page_count = 0;
     int32_t private_page_count = 0;
     int32_t generated_tokens = 0;
+    int32_t computed_tokens = 0;
+    bool is_prefilling = false;
 };
 
 struct KvPoolStats {

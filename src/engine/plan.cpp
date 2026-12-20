@@ -463,13 +463,30 @@ int32_t victim(std::span<const KvSlotSnapshot> active_slots) noexcept {
 
 int32_t victim_cost_aware(std::span<const KvSlotSnapshot> active_slots) noexcept {
     if (active_slots.size() <= 1) return -1;
+    // Tier 0: Never evict an already-decoding user if a newer prefilling slot can yield first.
+    int32_t newest_prefill = -1;
+    int32_t min_prefill_work = 0;
+    uint64_t newest_prefill_order = 0;
+    for (const KvSlotSnapshot& s : active_slots) {
+        if (!s.is_prefilling) continue;
+        if (newest_prefill < 0 || s.computed_tokens < min_prefill_work ||
+            (s.computed_tokens == min_prefill_work && s.admit_order > newest_prefill_order)) {
+            newest_prefill = s.slot_id;
+            min_prefill_work = s.computed_tokens;
+            newest_prefill_order = s.admit_order;
+        }
+    }
+    if (newest_prefill >= 0) return newest_prefill;
+
+    // Tier 1: All active slots are decoding — minimize wasted work per reclaimed private KV page.
     int32_t best_slot = -1;
     double best_cost = 0.0;
     uint64_t best_order = 0;
     for (const KvSlotSnapshot& s : active_slots) {
         if (s.private_page_count <= 0) continue;
-        // Minimize wasted generated tokens per actually-reclaimed private KV page.
-        const double work_cost = static_cast<double>(std::max(0, s.generated_tokens)) + 16.0;
+        const double work_cost =
+            static_cast<double>(std::max(0, s.computed_tokens)) * 0.25 +
+            static_cast<double>(std::max(0, s.generated_tokens)) * 4.0 + 16.0;
         const double cost_per_page = work_cost / static_cast<double>(s.private_page_count);
         if (best_slot < 0 || cost_per_page < best_cost - 1e-6 ||
             (std::abs(cost_per_page - best_cost) <= 1e-6 && s.admit_order > best_order)) {

@@ -1140,6 +1140,8 @@ void Loop::preempt_one_victim() {
         for (const auto& ar : active_) {
             if (ar && ar->slot_id == s.slot_id) {
                 s.generated_tokens = static_cast<int32_t>(ar->req->committed_gen.size());
+                s.computed_tokens = ar->is_prefilling ? ar->prefill_pos : ar->seq_tokens;
+                s.is_prefilling = ar->is_prefilling;
                 break;
             }
         }
