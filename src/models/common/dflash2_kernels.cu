@@ -4806,8 +4806,8 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
     const int q4_blocks = q4_topk_blocks(prefix_vocab);
     const int hot_blocks = q4_hot_tail_blocks(total_vocab - prefix_vocab);
     const int total_chunks = q4_blocks + hot_blocks;
-    for (int m_off = 0; m_off < m; m_off += 32) {
-        const int chunk = std::min(32, m - m_off);
+    for (int m_off = 0; m_off < m; m_off += 64) {
+        const int chunk = std::min(64, m - m_off);
         const __nv_bfloat16* x_p = x + static_cast<std::size_t>(m_off) * static_cast<std::size_t>(k);
         int32_t* qs_p = q8_qs_ws + static_cast<std::size_t>(m_off) * nblocks * 8u;
         float* d_p = q8_d_ws + static_cast<std::size_t>(m_off) * nblocks;
@@ -4825,8 +4825,20 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
         } else if (chunk <= 24) {
             launch_q4_topk_ksplit<3>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
                                      q4_blocks, total_chunks, stream);
-        } else {
+        } else if (chunk <= 32) {
             launch_q4_topk_ksplit<4>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
+                                     q4_blocks, total_chunks, stream);
+        } else if (chunk <= 40) {
+            launch_q4_topk_ksplit<5>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
+                                     q4_blocks, total_chunks, stream);
+        } else if (chunk <= 48) {
+            launch_q4_topk_ksplit<6>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
+                                     q4_blocks, total_chunks, stream);
+        } else if (chunk <= 56) {
+            launch_q4_topk_ksplit<7>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
+                                     q4_blocks, total_chunks, stream);
+        } else {
+            launch_q4_topk_ksplit<8>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
                                      q4_blocks, total_chunks, stream);
         }
         launch_q4_hot_tail(x_p, chunk, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks,

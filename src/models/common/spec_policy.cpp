@@ -45,7 +45,7 @@ void build_prior_shape(bool has_offloaded_experts,
         unhit_pow *= k_unhit_prob;
         const double unique_mult = (1.0 - unhit_pow) / k_one_hit;
         const double wide_head_cliff =
-            (rows > 32) ? (0.30 * static_cast<double>(rows - 32) / 16.0) : 0.0;
+            (rows > 64) ? (0.20 * static_cast<double>(rows - 64) / 32.0) : 0.0;
         shape[static_cast<std::size_t>(rows)] =
             1.0 + expert_slope * (unique_mult - 1.0) + row_slope * static_cast<double>(rows - 1) +
             wide_head_cliff;
