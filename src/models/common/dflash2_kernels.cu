@@ -1936,7 +1936,7 @@ __device__ __forceinline__ void q4_mma_block_step(uint32_t qx, uint32_t qy, uint
 }
 
 template <int MB>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, MB <= 4 ? 2 : 1)
 q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, int prefix_vocab,
                           int m, int top_k, const int32_t* __restrict__ q8_qs,
                           const float* __restrict__ q8_d, float* __restrict__ stage_vals,

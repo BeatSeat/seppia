@@ -1454,8 +1454,14 @@ bool test_gqa_sparse_slot_and_par_qsa_parity(GpuContext& ctx, Rng& rng) {
             h_bt[k_pages + p] = (p < 2048) ? p : ((k_pages - 1) - (p - 2048));
         }
         std::vector<SlotInput> h_slots(k_slots);
-        h_slots[0] = SlotInput{.slot_id = 0, .seq_tokens = k_blocks * k_ratio, .offset_rows = 0, .draft_tokens = 3};
-        h_slots[1] = SlotInput{.slot_id = 1, .seq_tokens = 4200 * k_ratio, .offset_rows = 4, .draft_tokens = 1};
+        h_slots[0].slot_id = 0;
+        h_slots[0].seq_tokens = k_blocks * k_ratio;
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = 3;
+        h_slots[1].slot_id = 1;
+        h_slots[1].seq_tokens = 4200 * k_ratio;
+        h_slots[1].offset_rows = 4;
+        h_slots[1].draft_tokens = 1;
 
         const auto h_q = randn_bf16(rng, static_cast<std::size_t>(k_rows * k_q_heads * k_hd), 0.35);
         DeviceArray<uint8_t> d_pool(h_pool);
@@ -1611,8 +1617,14 @@ bool test_gqa_sparse_slot_and_par_qsa_parity(GpuContext& ctx, Rng& rng) {
         DeviceArray<int32_t> d_sel(h_sel);
 
         std::vector<SlotInput> h_slots(k_slots);
-        h_slots[0] = SlotInput{.slot_id = 0, .seq_tokens = k_seq0, .offset_rows = 0, .draft_tokens = k_d0};
-        h_slots[1] = SlotInput{.slot_id = 1, .seq_tokens = k_seq1, .offset_rows = 1 + k_d0, .draft_tokens = k_d1};
+        h_slots[0].slot_id = 0;
+        h_slots[0].seq_tokens = k_seq0;
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = k_d0;
+        h_slots[1].slot_id = 1;
+        h_slots[1].seq_tokens = k_seq1;
+        h_slots[1].offset_rows = 1 + k_d0;
+        h_slots[1].draft_tokens = k_d1;
         DeviceArray<SlotInput> d_slots(h_slots);
 
         const std::size_t ws_b = attn::gqa_decode_paged_scratch_bytes(k_rows, shape);

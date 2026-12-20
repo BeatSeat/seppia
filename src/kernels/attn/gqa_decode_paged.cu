@@ -1224,7 +1224,7 @@ __device__ __forceinline__ void stage_tc_tok_kv_paged_cta(
 }
 
 template <class Tag>
-__global__ void __launch_bounds__(k_dm_nt, 3)
+__global__ void __launch_bounds__(k_dm_nt, 2)
 gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e,
                                        float* partials, uint32_t zero_opaque) {
     using S = GqaTcSparseMSmem<Tag::k_is_seal>;
