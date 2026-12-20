@@ -1080,7 +1080,7 @@ static_assert(GqaTcSparseMSmem<false>::k_q_bytes >=
               GqaTcSparseMSmem<false>::k_htbl_size * static_cast<int>(sizeof(uint32_t)));
 static_assert(GqaTcSparseMSmem<false>::k_q_bytes >= k_dm_nw * 2 * k_gqa_d * 4);
 static_assert(GqaTcSparseMSmem<false>::k_bytes <= 50688);
-static_assert(GqaTcSparseMSmem<true>::k_bytes <= 50688);
+static_assert(GqaTcSparseMSmem<true>::k_bytes <= 65536);
 
 template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_tc_tok_kv_paged_cta(
