@@ -664,7 +664,12 @@ void qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
              .q_heads = d.idx_q_heads, .head_dim = d.idx_hd, .compress_ratio = d.idx_ratio,
              .budget_tokens = d.idx_budget, .max_blocks = st.max_qsa_blocks,
              .read_only_verify = true, .scratch = sel_ws.data, .scratch_bytes = sel_ws.bytes,
-             .selected_blocks = sel_blocks.data, .selected_counts = nullptr, .sort_output = false},
+             .selected_blocks = sel_blocks.data, .selected_counts = nullptr, .sort_output = false,
+             .common_prefix_pages_dev =
+                 st.step_in_dev ? &st.step_in_dev->common_prefix_pages : nullptr,
+             .common_ref_slot_dev = st.step_in_dev ? &st.step_in_dev->common_ref_slot : nullptr,
+             .common_slot_mask_dev =
+                 st.step_in_dev ? &st.step_in_dev->common_slot_mask : nullptr},
             c.stream);
     }
     kernels::attn::gqa_decode_paged(

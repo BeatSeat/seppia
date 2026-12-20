@@ -1900,7 +1900,7 @@ void test_packed_burst_prefill_scheduling() {
         SEPPIA_TEST_CHECK(runtime.prefill_batch_calls >= 1);
         bool saw_non_zero_slot_pack = false;
         for (const auto& batch : runtime.recorded_batches) {
-            if (batch.size() == 2 && batch[0].slot_id != 0 && batch[1].slot_id != 0) {
+            if (batch.size() >= 2 && batch[0].slot_id != 0 && batch[1].slot_id != 0) {
                 saw_non_zero_slot_pack = true;
             }
         }

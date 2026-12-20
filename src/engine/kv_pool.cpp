@@ -972,6 +972,76 @@ std::vector<int32_t> KvPool::slot_pages(int32_t slot_id) const {
     return slots_[static_cast<std::size_t>(slot_id)].pages;
 }
 
+KvCommonPrefix KvPool::common_prefix_pages(std::span<const int32_t> slot_ids) const noexcept {
+    KvCommonPrefix out{};
+    if (slot_ids.size() < 2) return out;
+    std::lock_guard lock(mu_);
+    // Group active slots with sealed pages by their physical page 0 and pick the dominant group.
+    int32_t best_p0 = -1;
+    int best_cnt = 0;
+    for (std::size_t i = 0; i < slot_ids.size(); ++i) {
+        const int32_t sid = slot_ids[i];
+        if (sid < 0 || sid >= cfg_.max_slots) continue;
+        const ActiveSlot& s = slots_[static_cast<std::size_t>(sid)];
+        if (!s.is_active || s.sealed_pages <= 0 || s.pages.empty()) continue;
+        const int32_t p0 = s.pages[0];
+        int cnt = 0;
+        for (std::size_t j = 0; j < slot_ids.size(); ++j) {
+            const int32_t sj = slot_ids[j];
+            if (sj < 0 || sj >= cfg_.max_slots) continue;
+            const ActiveSlot& o = slots_[static_cast<std::size_t>(sj)];
+            if (o.is_active && o.sealed_pages > 0 && !o.pages.empty() && o.pages[0] == p0) ++cnt;
+        }
+        if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_p0 = p0;
+        }
+    }
+    if (best_cnt < 2) return out;
+
+    int32_t ref_slot = -1;
+    int32_t min_sealed = std::numeric_limits<int32_t>::max();
+    uint64_t mask = 0;
+    std::array<int32_t, models::k_max_active_slots> group{};
+    int gcnt = 0;
+    for (int32_t sid : slot_ids) {
+        if (sid < 0 || sid >= cfg_.max_slots || sid >= 64) continue;
+        const ActiveSlot& s = slots_[static_cast<std::size_t>(sid)];
+        if (!s.is_active || s.sealed_pages <= 0 || s.pages.empty() || s.pages[0] != best_p0) {
+            continue;
+        }
+        if (ref_slot < 0) ref_slot = sid;
+        const int32_t sp = std::min<int32_t>(s.sealed_pages, static_cast<int32_t>(s.pages.size()));
+        min_sealed = std::min(min_sealed, sp);
+        mask |= (uint64_t{1} << static_cast<unsigned>(sid));
+        if (gcnt < models::k_max_active_slots) group[static_cast<std::size_t>(gcnt++)] = sid;
+    }
+    if (gcnt < 2 || min_sealed <= 0 || ref_slot < 0) return out;
+
+    // Binary search longest identical physical page prefix across the shared group (O(B log L)).
+    const auto& ref_pages = slots_[static_cast<std::size_t>(ref_slot)].pages;
+    int32_t lo = 1;
+    int32_t hi = min_sealed;
+    while (lo < hi) {
+        const int32_t mid = lo + (hi - lo + 1) / 2;
+        const int32_t target_pid = ref_pages[static_cast<std::size_t>(mid - 1)];
+        bool all_eq = true;
+        for (int k = 1; k < gcnt; ++k) {
+            const auto& gp = slots_[static_cast<std::size_t>(group[static_cast<std::size_t>(k)])].pages;
+            if (gp[static_cast<std::size_t>(mid - 1)] != target_pid) {
+                all_eq = false;
+                break;
+            }
+        }
+        if (all_eq) lo = mid;
+        else hi = mid - 1;
+    }
+    out.pages = lo;
+    out.ref_slot = ref_slot;
+    out.slot_mask = mask;
+    return out;
+}
+
 std::vector<KvSlotSnapshot> KvPool::active_slot_snapshots() const {
     std::lock_guard lock(mu_);
     std::vector<KvSlotSnapshot> out;

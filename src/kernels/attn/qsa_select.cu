@@ -323,6 +323,330 @@ __device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict
     return -1;
 }
 
+constexpr int k_qsa_tc_nw = 4;
+constexpr int k_qsa_tc_nt = k_qsa_tc_nw * 32;
+constexpr int k_qsa_tc_bm = 16;
+constexpr int k_qsa_tc_bn = 64;
+constexpr int k_qsa_tc_dch = k_qsa_head_dim / 8;
+
+__device__ __forceinline__ int qsa_map_pool_block_sel(const int32_t* __restrict__ bt, int max_pages,
+                                                      int bpp_shift, int bpp_mask, int b) {
+    const int lp = b >> bpp_shift;
+    const int raw_pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int phys_page = raw_pp >= 0 ? raw_pp : 0;
+    return (phys_page << bpp_shift) | (b & bpp_mask);
+}
+
+__device__ __forceinline__ void qsa_stage_q_head_pdl(uint16_t* dst,
+                                                     const uint16_t* __restrict__ q_idx, int m_base,
+                                                     int m_lim, int q_heads, int h, int tid) {
+#pragma unroll
+    for (int u = 0; u < (k_qsa_tc_bm * k_qsa_tc_dch) / k_qsa_tc_nt; ++u) {
+        const int id = tid + u * k_qsa_tc_nt;
+        const int r = id >> 4;
+        const int c = id & 15;
+        const int mi = m_base + r;
+        const uint4 qv =
+            (mi < m_lim)
+                ? pdl_load_gpu_relaxed_u4(
+                      q_idx + (static_cast<std::size_t>(mi) * q_heads + h) * k_qsa_head_dim +
+                      c * 8)
+                : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_qsa_tc_dch>(r, c)) = qv;
+    }
+}
+
+__global__ void __launch_bounds__(k_qsa_tc_nt, 3)
+qsa_score_slots_shared_tc_kernel(const uint16_t* __restrict__ q_idx,
+                                 const uint8_t* __restrict__ k_pool_fp8,
+                                 const int32_t* __restrict__ block_tables, int max_pages_per_slot,
+                                 const SlotInput* __restrict__ slots_dev, int bucket_slots,
+                                 int max_rows, int q_heads, int compress_ratio, int max_blocks,
+                                 int bpp_shift, int bpp_mask, bool read_only_verify,
+                                 const int32_t* __restrict__ common_prefix_pages_dev,
+                                 const int32_t* __restrict__ common_ref_slot_dev,
+                                 const uint64_t* __restrict__ common_slot_mask_dev,
+                                 float* __restrict__ scores, uint32_t zero_opaque) {
+    __shared__ __align__(128) uint16_t s_k[k_qsa_tc_bn * k_qsa_head_dim];
+    __shared__ __align__(128) uint16_t s_q[4][k_qsa_tc_bm * k_qsa_head_dim];
+    __shared__ int s_nblk[k_qsa_tc_bm];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+    const int m_base = static_cast<int>(blockIdx.y) * k_qsa_tc_bm;
+    const int b_first = static_cast<int>(blockIdx.x) * k_qsa_tc_bn;
+
+    pdl_wait_fenced(zero_opaque);
+    const int common_pages = pdl_load_gpu_relaxed_i32(common_prefix_pages_dev);
+    const int ref_slot = pdl_load_gpu_relaxed_i32(common_ref_slot_dev);
+    const uint64_t slot_mask = *common_slot_mask_dev;
+    if (common_pages <= 0 || ref_slot < 0 || slot_mask == 0ULL) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int common_blocks_raw = common_pages << bpp_shift;
+    const int common_blocks = common_blocks_raw < max_blocks ? common_blocks_raw : max_blocks;
+    if (b_first >= common_blocks) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    if (tid < k_qsa_tc_bm) {
+        const int mi = m_base + tid;
+        int nb = 0;
+        if (mi < max_rows) {
+            const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, mi);
+            if (b >= 0) {
+                const SlotInput s = slots_dev[b];
+                if (s.slot_id >= 0 && s.slot_id < 64 &&
+                    ((slot_mask >> static_cast<unsigned>(s.slot_id)) & 1ULL) != 0ULL) {
+                    const int dt = mi - s.offset_rows;
+                    const int nv =
+                        (read_only_verify ? s.seq_tokens : (s.seq_tokens + dt + 1)) / compress_ratio;
+                    nb = nv < common_blocks ? nv : common_blocks;
+                }
+            }
+        }
+        s_nblk[tid] = nb;
+    }
+    __syncthreads();
+
+    int n_blocks_max = 0;
+#pragma unroll
+    for (int r = 0; r < k_qsa_tc_bm; ++r) {
+        if (s_nblk[r] > n_blocks_max) n_blocks_max = s_nblk[r];
+    }
+    if (b_first >= n_blocks_max) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int m_lim = (m_base + k_qsa_tc_bm < max_rows) ? (m_base + k_qsa_tc_bm) : max_rows;
+    for (int h = 0; h < q_heads; ++h) {
+        qsa_stage_q_head_pdl(s_q[h], q_idx, m_base, m_lim, q_heads, h, tid);
+    }
+
+    const int n_blocks_r[2] = {s_nblk[gid], s_nblk[gid + 8]};
+    const int32_t* const bt = block_tables + static_cast<int64_t>(ref_slot) * max_pages_per_slot;
+    const int grid_stride = static_cast<int>(gridDim.x) * k_qsa_tc_bn;
+
+    for (int b_base = b_first; b_base < n_blocks_max; b_base += grid_stride) {
+#pragma unroll
+        for (int u = 0; u < (k_qsa_tc_bn * (k_qsa_head_dim / 16)) / k_qsa_tc_nt; ++u) {
+            const int id = tid + u * k_qsa_tc_nt;
+            const int r = id >> 3;
+            const int c = id & 7;
+            const int b = b_base + r;
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            if (b < n_blocks_max) {
+                const int pb = qsa_map_pool_block_sel(bt, max_pages_per_slot, bpp_shift, bpp_mask, b);
+                raw = pdl_load_gpu_relaxed_u4(
+                    k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16);
+            }
+            *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_qsa_tc_dch>(r, 2 * c)) =
+                make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
+                           fp8x::e4m3x2_to_bf16x2(raw.y & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.y >> 16));
+            *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_qsa_tc_dch>(r, 2 * c + 1)) =
+                make_uint4(fp8x::e4m3x2_to_bf16x2(raw.z & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.z >> 16),
+                           fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
+        }
+        __syncthreads();
+
+        float total[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        for (int h = 0; h < q_heads; ++h) {
+            float dot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+            for (int kk = 0; kk < k_qsa_tc_dch / 2; ++kk) {
+                uint32_t qa[4];
+                ldmatrix_x4(qa, s_q[h] + swizzle_chunk<k_qsa_tc_dch>(lane & 15,
+                                                                     kk * 2 + (lane >> 4)));
+                uint32_t kb[4];
+                ldmatrix_x4(kb, s_k + swizzle_chunk<k_qsa_tc_dch>(
+                                          warp * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                          kk * 2 + ((lane >> 3) & 1)));
+                mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
+                mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
+            }
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) total[nt][e] += fmaxf(dot[nt][e], 0.0f);
+            }
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = e >> 1;
+                const int mi = m_base + gid + r * 8;
+                const int b = b_base + warp * 16 + nt * 8 + t4 * 2 + (e & 1);
+                if (b < n_blocks_r[r]) {
+                    scores[static_cast<std::size_t>(mi) * max_blocks + b] =
+                        fmaxf(total[nt][e] * k_rsqrt_d, 0.0f) + 0.0f;
+                }
+            }
+        }
+        if (b_base + grid_stride < n_blocks_max) __syncthreads();
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(k_qsa_tc_nt, 3)
+qsa_score_slots_priv_tc_kernel(const uint16_t* __restrict__ q_idx,
+                               const uint8_t* __restrict__ k_pool_fp8,
+                               const int32_t* __restrict__ block_tables, int max_pages_per_slot,
+                               const SlotInput* __restrict__ slots_dev, int max_rows, int q_heads,
+                               int compress_ratio, int max_blocks, int bpp_shift, int bpp_mask,
+                               bool read_only_verify,
+                               const int32_t* __restrict__ common_prefix_pages_dev,
+                               const int32_t* __restrict__ common_ref_slot_dev,
+                               const uint64_t* __restrict__ common_slot_mask_dev,
+                               float* __restrict__ scores, uint32_t zero_opaque) {
+    __shared__ __align__(128) uint16_t s_k[k_qsa_tc_bn * k_qsa_head_dim];
+    __shared__ __align__(128) uint16_t s_q[4][k_qsa_tc_bm * k_qsa_head_dim];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+    const int b_slot = static_cast<int>(blockIdx.y);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput s = slots_dev[b_slot];
+    if (s.slot_id < 0 || s.offset_rows >= max_rows) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    int b_start = 0;
+    if (common_prefix_pages_dev != nullptr && common_ref_slot_dev != nullptr &&
+        common_slot_mask_dev != nullptr && s.slot_id < 64) {
+        const int common_pages = pdl_load_gpu_relaxed_i32(common_prefix_pages_dev);
+        const int ref_slot = pdl_load_gpu_relaxed_i32(common_ref_slot_dev);
+        const uint64_t slot_mask = *common_slot_mask_dev;
+        if (common_pages > 0 && ref_slot >= 0 &&
+            ((slot_mask >> static_cast<unsigned>(s.slot_id)) & 1ULL) != 0ULL) {
+            const int cb = common_pages << bpp_shift;
+            b_start = cb < max_blocks ? cb : max_blocks;
+        }
+    }
+
+    const int slot_m_raw = 1 + s.draft_tokens;
+    const int slot_m = (s.offset_rows + slot_m_raw <= max_rows) ? slot_m_raw
+                                                                : (max_rows - s.offset_rows);
+    const int n_vis_max =
+        (read_only_verify ? s.seq_tokens : (s.seq_tokens + slot_m)) / compress_ratio;
+    const int n_blocks_max = n_vis_max < max_blocks ? n_vis_max : max_blocks;
+    const int b_first = b_start + static_cast<int>(blockIdx.x) * k_qsa_tc_bn;
+    if (slot_m <= 0 || b_first >= n_blocks_max) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int32_t* const bt = block_tables + static_cast<int64_t>(s.slot_id) * max_pages_per_slot;
+    const int grid_stride = static_cast<int>(gridDim.x) * k_qsa_tc_bn;
+    const int m_end = s.offset_rows + slot_m;
+
+    for (int sub_m = 0; sub_m < slot_m; sub_m += k_qsa_tc_bm) {
+        const int m_base = s.offset_rows + sub_m;
+        const int m_lim = (m_base + k_qsa_tc_bm < m_end) ? (m_base + k_qsa_tc_bm) : m_end;
+        for (int h = 0; h < q_heads; ++h) {
+            qsa_stage_q_head_pdl(s_q[h], q_idx, m_base, m_lim, q_heads, h, tid);
+        }
+
+        int n_blocks_r[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int mi = m_base + gid + r * 8;
+            if (mi < m_lim) {
+                const int dt = mi - s.offset_rows;
+                const int nv =
+                    (read_only_verify ? s.seq_tokens : (s.seq_tokens + dt + 1)) / compress_ratio;
+                n_blocks_r[r] = nv < max_blocks ? nv : max_blocks;
+            } else {
+                n_blocks_r[r] = 0;
+            }
+        }
+
+        for (int b_base = b_first; b_base < n_blocks_max; b_base += grid_stride) {
+#pragma unroll
+            for (int u = 0; u < (k_qsa_tc_bn * (k_qsa_head_dim / 16)) / k_qsa_tc_nt; ++u) {
+                const int id = tid + u * k_qsa_tc_nt;
+                const int r = id >> 3;
+                const int c = id & 7;
+                const int b = b_base + r;
+                uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+                if (b < n_blocks_max) {
+                    const int pb =
+                        qsa_map_pool_block_sel(bt, max_pages_per_slot, bpp_shift, bpp_mask, b);
+                    raw = pdl_load_gpu_relaxed_u4(
+                        k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16);
+                }
+                *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_qsa_tc_dch>(r, 2 * c)) =
+                    make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
+                               fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
+                               fp8x::e4m3x2_to_bf16x2(raw.y & 0xFFFFu),
+                               fp8x::e4m3x2_to_bf16x2(raw.y >> 16));
+                *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_qsa_tc_dch>(r, 2 * c + 1)) =
+                    make_uint4(fp8x::e4m3x2_to_bf16x2(raw.z & 0xFFFFu),
+                               fp8x::e4m3x2_to_bf16x2(raw.z >> 16),
+                               fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
+                               fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
+            }
+            __syncthreads();
+
+            float total[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            for (int h = 0; h < q_heads; ++h) {
+                float dot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+                for (int kk = 0; kk < k_qsa_tc_dch / 2; ++kk) {
+                    uint32_t qa[4];
+                    ldmatrix_x4(qa, s_q[h] + swizzle_chunk<k_qsa_tc_dch>(lane & 15,
+                                                                         kk * 2 + (lane >> 4)));
+                    uint32_t kb[4];
+                    ldmatrix_x4(kb, s_k + swizzle_chunk<k_qsa_tc_dch>(
+                                              warp * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                              kk * 2 + ((lane >> 3) & 1)));
+                    mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
+                    mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) total[nt][e] += fmaxf(dot[nt][e], 0.0f);
+                }
+            }
+
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int r = e >> 1;
+                    const int mi = m_base + gid + r * 8;
+                    const int b = b_base + warp * 16 + nt * 8 + t4 * 2 + (e & 1);
+                    if (b < n_blocks_r[r]) {
+                        scores[static_cast<std::size_t>(mi) * max_blocks + b] =
+                            fmaxf(total[nt][e] * k_rsqrt_d, 0.0f) + 0.0f;
+                    }
+                }
+            }
+            if (b_base + grid_stride < n_blocks_max || sub_m + k_qsa_tc_bm < slot_m) {
+                __syncthreads();
+            }
+        }
+    }
+    pdl_launch_dependents();
+}
+
 __global__ void __launch_bounds__(256, 2)
 qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
                              const uint8_t* __restrict__ k_pool_fp8,
@@ -572,13 +896,42 @@ void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
 
     auto s = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();
-    const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, 128);
-    const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.max_rows));
-    CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
-                          static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
-                          args.block_tables, args.max_pages_per_slot, args.slots_dev,
-                          args.bucket_slots, args.q_heads, args.compress_ratio, args.max_blocks,
-                          args.read_only_verify, static_cast<float*>(args.scratch), 0u));
+    const int bpp = k_kv_page_tokens / args.compress_ratio;
+    const bool bpp_pow2 = (bpp > 0) && ((bpp & (bpp - 1)) == 0);
+    if (args.q_heads <= 4 && bpp_pow2) {
+        int bpp_shift = 0;
+        while ((1 << bpp_shift) < bpp) ++bpp_shift;
+        const int bpp_mask = bpp - 1;
+        const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, k_qsa_tc_bn), 1, 256);
+        if (args.common_prefix_pages_dev != nullptr && args.common_ref_slot_dev != nullptr &&
+            args.common_slot_mask_dev != nullptr) {
+            const int row_tiles = math::ceil_div(args.max_rows, k_qsa_tc_bm);
+            const dim3 sh_grid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(row_tiles));
+            CUDA_CHECK(pdl_launch(
+                qsa_score_slots_shared_tc_kernel, sh_grid, dim3(k_qsa_tc_nt), 0, s, use_pdl,
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.block_tables,
+                args.max_pages_per_slot, args.slots_dev, args.bucket_slots, args.max_rows,
+                args.q_heads, args.compress_ratio, args.max_blocks, bpp_shift, bpp_mask,
+                args.read_only_verify, args.common_prefix_pages_dev, args.common_ref_slot_dev,
+                args.common_slot_mask_dev, static_cast<float*>(args.scratch), 0u));
+        }
+        const dim3 pr_grid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.bucket_slots));
+        CUDA_CHECK(pdl_launch(
+            qsa_score_slots_priv_tc_kernel, pr_grid, dim3(k_qsa_tc_nt), 0, s, use_pdl,
+            static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.block_tables,
+            args.max_pages_per_slot, args.slots_dev, args.max_rows, args.q_heads,
+            args.compress_ratio, args.max_blocks, bpp_shift, bpp_mask, args.read_only_verify,
+            args.common_prefix_pages_dev, args.common_ref_slot_dev, args.common_slot_mask_dev,
+            static_cast<float*>(args.scratch), 0u));
+    } else {
+        const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, 128);
+        const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.max_rows));
+        CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
+                              static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
+                              args.block_tables, args.max_pages_per_slot, args.slots_dev,
+                              args.bucket_slots, args.q_heads, args.compress_ratio, args.max_blocks,
+                              args.read_only_verify, static_cast<float*>(args.scratch), 0u));
+    }
 
     const dim3 fgrid(1u, static_cast<unsigned>(args.max_rows));
     CUDA_CHECK(pdl_launch(qsa_select_slots_kernel, fgrid, dim3(k_fused_topk_nt), 0, s, use_pdl,

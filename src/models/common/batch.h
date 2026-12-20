@@ -155,6 +155,9 @@ struct BatchRequest {
     int bitmask_stride_words = 0;
     bool record_taps = false;
     bool allow_graph = true;
+    int32_t common_prefix_pages = 0;
+    int32_t common_ref_slot = -1;
+    uint64_t common_slot_mask = 0;
 
     constexpr bool is_spec_verify() const noexcept { return verify_bucket_rows > 0; }
 };

@@ -512,6 +512,9 @@ struct QsaIndexSelectSlots {
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
     bool sort_output = true;
+    const int32_t* common_prefix_pages_dev = nullptr;
+    const int32_t* common_ref_slot_dev = nullptr;
+    const uint64_t* common_slot_mask_dev = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelectSlots>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelectSlots>);

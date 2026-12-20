@@ -137,6 +137,9 @@ struct StepInDev {
     const int32_t* dev_draft_tokens = nullptr;
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[k_max_active_slots]{};
+    int32_t common_prefix_pages = 0;
+    int32_t common_ref_slot = -1;
+    uint64_t common_slot_mask = 0;
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);

@@ -102,6 +102,12 @@ struct KvSlotSnapshot {
     bool is_prefilling = false;
 };
 
+struct KvCommonPrefix {
+    int32_t pages = 0;
+    int32_t ref_slot = -1;
+    uint64_t slot_mask = 0;
+};
+
 struct KvPoolStats {
     int reserved_max_pages = 0;
     int mapped_pages = 0;
@@ -188,6 +194,7 @@ class KvPool {
     void release_slot(int32_t slot_id);
 
     std::vector<int32_t> slot_pages(int32_t slot_id) const;
+    KvCommonPrefix common_prefix_pages(std::span<const int32_t> slot_ids) const noexcept;
     std::vector<KvSlotSnapshot> active_slot_snapshots() const;
     bool is_slot_active(int32_t slot_id) const;
     int32_t page_refcount(int32_t page_id) const;

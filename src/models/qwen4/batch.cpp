@@ -355,6 +355,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     in.cur_gdn_bank = next_gdn_bank;
     in.active_rows = req.total_rows > 0 ? req.total_rows : exec_rows;
     in.active_slots = req.active_slots;
+    in.common_prefix_pages = req.common_prefix_pages;
+    in.common_ref_slot = req.common_ref_slot;
+    in.common_slot_mask = req.common_slot_mask;
     if (!weights_->embed_on_host && req.dev_drafts.tokens_dev != nullptr &&
         req.dev_drafts.stride_tokens > 0) {
         in.dev_draft_tokens = req.dev_drafts.tokens_dev;

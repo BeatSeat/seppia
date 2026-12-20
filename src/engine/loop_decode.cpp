@@ -1612,6 +1612,13 @@ void Loop::step_batched_decode() {
     const bool record_taps = drafter_ != nullptr && drafter_->has_taps() &&
                              (any_neural_eligible || wants_reanchor);
 
+    std::array<int32_t, models::k_max_active_slots> active_sids{};
+    for (int di = 0; di < active_decode_count; ++di) {
+        active_sids[static_cast<std::size_t>(di)] = slot_inputs[static_cast<std::size_t>(di)].slot_id;
+    }
+    const KvCommonPrefix common_pfx = kv_pool_.common_prefix_pages(
+        std::span<const int32_t>(active_sids.data(), static_cast<std::size_t>(active_decode_count)));
+
     const auto step_t0 = now();
     const models::BatchResult batch_result = runtime_.step_batch(models::BatchRequest{
         .bucket_slots = bucket_slots,
@@ -1628,6 +1635,9 @@ void Loop::step_batched_decode() {
         .bitmask_stride_words = any_bitmask ? bitmask_stride_words : 0,
         .record_taps = record_taps,
         .allow_graph = true,
+        .common_prefix_pages = common_pfx.pages,
+        .common_ref_slot = common_pfx.ref_slot,
+        .common_slot_mask = common_pfx.slot_mask,
     });
     const auto step_t1 = now();
     if (!batch_result.was_graph_capture) {
