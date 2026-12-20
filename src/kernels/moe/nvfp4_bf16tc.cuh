@@ -889,7 +889,7 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
                                       int inter, int top_k, uint16_t* __restrict__ out,
                                       const float2* __restrict__ delta_gu, float swiglu_limit) {
     union SmemBuf {
-        uint4 x[4][34];
+        uint4 x[2][4][34];
         float gu[32][8];
     };
     __shared__ SmemBuf smem;
@@ -970,9 +970,13 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
         const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(local_r1)) * row_sb;
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int stage = 0;
+        if (hidden > 0) {
+            load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, 0, smem.x[0]);
+            __syncthreads();
+        }
 #pragma unroll 1
         for (int k_base = 0; k_base < hidden; k_base += 128) {
-            load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, k_base, smem.x);
             const int c = (k_base >> 5) + t;
             Nvfp4Chunk r0{make_uint4(0u, 0u, 0u, 0u), 0u};
             Nvfp4Chunk r1{make_uint4(0u, 0u, 0u, 0u), 0u};
@@ -980,11 +984,17 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
                 if (valid0) r0 = load_nvfp4_chunk<E>(w0, s0, c, wpol);
                 if (valid1) r1 = load_nvfp4_chunk<E>(w1, s1, c, wpol);
             }
-            __syncthreads();
-            mma_nvfp4_bf16_u4(r0, r1, smem.x[0][g * 4 + t], smem.x[1][g * 4 + t],
-                              smem.x[2][g * 4 + t], smem.x[3][g * 4 + t], acc);
-            __syncthreads();
+            const int next_k = k_base + 128;
+            const int next_stage = stage ^ 1;
+            if (next_k < hidden) {
+                load_bf16_tile128_to_smem(x, s_tok, m_chunk, hidden, next_k, smem.x[next_stage]);
+            }
+            mma_nvfp4_bf16_u4(r0, r1, smem.x[stage][0][g * 4 + t], smem.x[stage][1][g * 4 + t],
+                              smem.x[stage][2][g * 4 + t], smem.x[stage][3][g * 4 + t], acc);
+            if (next_k < hidden) __syncthreads();
+            stage = next_stage;
         }
+        if constexpr (k_split) __syncthreads();
 
         const float wfac = ld_ro_weight_f32(wfactor + e);
         const int t0 = 2 * t;
@@ -1077,7 +1087,7 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
                                               const uint8_t* __restrict__ ws,
                                               const float* __restrict__ wfactor, int hidden,
                                               int inter, float* __restrict__ slots_f32) {
-    __shared__ uint4 smem_x[4][34];
+    __shared__ uint4 smem_x[2][4][34];
     __shared__ int32_t s_slot[8];
     __shared__ float s_tw[8];
 
@@ -1123,9 +1133,13 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
         const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(r1)) * row_sb;
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int stage = 0;
+        if (inter > 0) {
+            load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, 0, smem_x[0]);
+            __syncthreads();
+        }
 #pragma unroll 1
         for (int k_base = 0; k_base < inter; k_base += 128) {
-            load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, k_base, smem_x);
             const int c = (k_base >> 5) + t;
             Nvfp4Chunk rw0{make_uint4(0u, 0u, 0u, 0u), 0u};
             Nvfp4Chunk rw1{make_uint4(0u, 0u, 0u, 0u), 0u};
@@ -1133,10 +1147,15 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
                 if (valid0) rw0 = load_nvfp4_chunk<E>(w0, s0, c, wpol);
                 if (valid1) rw1 = load_nvfp4_chunk<E>(w1, s1, c, wpol);
             }
-            __syncthreads();
-            mma_nvfp4_bf16_u4(rw0, rw1, smem_x[0][g * 4 + t], smem_x[1][g * 4 + t],
-                              smem_x[2][g * 4 + t], smem_x[3][g * 4 + t], acc);
-            __syncthreads();
+            const int next_k = k_base + 128;
+            const int next_stage = stage ^ 1;
+            if (next_k < inter) {
+                load_bf16_tile128_to_smem(act, s_slot, m_chunk, inter, next_k, smem_x[next_stage]);
+            }
+            mma_nvfp4_bf16_u4(rw0, rw1, smem_x[stage][0][g * 4 + t], smem_x[stage][1][g * 4 + t],
+                              smem_x[stage][2][g * 4 + t], smem_x[stage][3][g * 4 + t], acc);
+            if (next_k < inter) __syncthreads();
+            stage = next_stage;
         }
 
         const float wfac = ld_ro_weight_f32(wfactor + e);
@@ -1690,7 +1709,10 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = expert.w13_factor;
     const bool split = expert.gate_up == GateUpLayout::split;
-    if ((m == 1 || (m <= k_max_decode_m && policy.block_scaled_mma)) && shape.top_k <= 8) {
+    // On Blackwell SM120a (188 SMs), decode_kernel saturates at m=1..2 but drops to ~56% HBM BW
+    // at m=4..8 due to duplicate-slot CTAs and 8-channel tiles; persistent_kernel hits ~95% D2D!
+    const int decode_max_m = policy.block_scaled_mma ? 2 : 1;
+    if (m <= decode_max_m && shape.top_k <= 8) {
         const dim3 grid(static_cast<unsigned>((shape.inter + 7) >> 3),
                         static_cast<unsigned>(m * shape.top_k));
         for_bools(
