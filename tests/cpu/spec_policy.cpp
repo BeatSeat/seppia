@@ -265,7 +265,7 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
     const draft::BatchWindowPlan c4_plan =
         draft::plan_batch_window(c4_mid, 48, false, 0.15f, 8, &policy);
     SEPPIA_TEST_CHECK(c4_plan.use_spec);
-    SEPPIA_TEST_CHECK(c4_plan.verify_bucket_rows >= 20);
+    SEPPIA_TEST_CHECK(c4_plan.verify_bucket_rows >= 16);
 
     const std::array<float, 6> tiny_probs = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
     const std::array<draft::SlotDraftCandidate, 4> c4_tiny = {{

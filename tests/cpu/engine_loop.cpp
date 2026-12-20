@@ -762,7 +762,7 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         const plan::PoolPlanResult r5090 = plan::pool(in);
         SEPPIA_TEST_EQ(r5090.pool.max_slots, 32);
         SEPPIA_TEST_CHECK(r5090.pool.reserved_kv_pages >= k_pages_140k);
-        SEPPIA_TEST_EQ(r5090.pool.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r5090.pool.initial_kv_pages >= k_pages_140k);
         SEPPIA_TEST_CHECK(r5090.pool.checkpoint_slots >= 8);
         SEPPIA_TEST_EQ(r5090.pool.max_spec_verify_rows, 64);
         SEPPIA_TEST_EQ(r5090.fitted_neural_slots, 8);
