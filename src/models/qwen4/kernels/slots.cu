@@ -283,6 +283,82 @@ __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
 
 template <weights::Storage k_fmt>
 __global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_slots_hd128_kernel(const uint8_t* __restrict__ table_dev,
+                                          PleDeviceParams params,
+                                          const int32_t* __restrict__ tokens_dev,
+                                          const int32_t* __restrict__ slot_prev_tokens_dev,
+                                          int prev_stride_elems,
+                                          const kernels::SlotInput* __restrict__ slots_dev,
+                                          int bucket_slots, int max_rows,
+                                          __nv_bfloat16* __restrict__ out_bf16,
+                                          uint32_t zero_opaque) {
+    constexpr int k_block_bytes = slot_ple_block_bytes<k_fmt>();
+    constexpr int k_row_bytes = 4 * k_block_bytes;
+    constexpr int k_row_u32 = k_row_bytes / 4;
+    static_assert((k_row_bytes % 4) == 0);
+
+    __shared__ uint32_t smem_rows[k_ple_uva_warps][k_row_u32];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = max_rows * params.n_heads;
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    if (row_linear >= total_out_rows) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int row_idx = row_linear / params.n_heads;
+    const int head = row_linear - row_idx * params.n_heads;
+
+    int b = -1;
+    if (lane == 0) b = find_slot_row(slots_dev, bucket_slots, row_idx);
+    b = __shfl_sync(0xFFFFFFFFu, b, 0);
+    if (b < 0) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const kernels::SlotInput s = slots_dev[b];
+    const int32_t* const prev =
+        slot_prev_tokens_dev
+            ? (slot_prev_tokens_dev + static_cast<int64_t>(s.slot_id) * prev_stride_elems)
+            : nullptr;
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_slot_row(params, tokens_dev, prev, s.offset_rows,
+                                   row_idx - s.offset_rows, head);
+    }
+    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    if (row_id >= params.total_rows) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const auto* src_u32 = reinterpret_cast<const uint32_t*>(
+        table_dev + row_id * static_cast<std::size_t>(k_row_bytes));
+#pragma unroll
+    for (int i = lane; i < k_row_u32; i += 32) {
+        smem_rows[warp][i] = src_u32[i];
+    }
+    __syncwarp();
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
+    __nv_bfloat16* dst = out_bf16 + static_cast<int64_t>(row_linear) * 128;
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        dst[blk * 32 + lane] =
+            slot_ple_dequant<k_fmt>(raw + blk * k_block_bytes, lane, params.fp8_scale);
+    }
+    kernels::pdl_launch_dependents();
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
 ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDeviceParams params,
                                     const int32_t* __restrict__ tokens_dev,
                                     const int32_t* __restrict__ slot_prev_tokens_dev,
@@ -582,34 +658,34 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_de
     const dim3 grid(static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps)));
     const bool use_pdl = kernels::pdl_device_enabled();
     const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
+    const bool use_hd128 =
+        (params.head_dim == 128) && ((reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u);
+    auto launch_fmt = [&](auto tag) {
+        constexpr weights::Storage k_fmt = decltype(tag)::value;
+        if (use_hd128) {
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_hd128_kernel<k_fmt>, grid, dim3(k_ple_uva_threads), 0,
+                stream, use_pdl, table_u8, params, tokens_dev, slot_prev_tokens_dev,
+                prev_stride_elems, slots_dev, bucket_slots, max_rows, out_bf16, 0u));
+        } else {
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<k_fmt>, grid, dim3(k_ple_uva_threads), 0,
+                stream, use_pdl, table_u8, params, tokens_dev, slot_prev_tokens_dev,
+                prev_stride_elems, slots_dev, bucket_slots, max_rows, out_bf16, 0u));
+        }
+    };
     switch (storage) {
         case weights::Storage::iq4_nl:
-            CUDA_CHECK(kernels::pdl_launch(
-                ple_uva_gather_dequant_slots_kernel<weights::Storage::iq4_nl>, grid,
-                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+            launch_fmt(std::integral_constant<weights::Storage, weights::Storage::iq4_nl>{});
             return;
         case weights::Storage::q4_1:
-            CUDA_CHECK(kernels::pdl_launch(
-                ple_uva_gather_dequant_slots_kernel<weights::Storage::q4_1>, grid,
-                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+            launch_fmt(std::integral_constant<weights::Storage, weights::Storage::q4_1>{});
             return;
         case weights::Storage::q8_0:
-            CUDA_CHECK(kernels::pdl_launch(
-                ple_uva_gather_dequant_slots_kernel<weights::Storage::q8_0>, grid,
-                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+            launch_fmt(std::integral_constant<weights::Storage, weights::Storage::q8_0>{});
             return;
         case weights::Storage::fp8_e4m3:
-            CUDA_CHECK(kernels::pdl_launch(
-                ple_uva_gather_dequant_slots_kernel<weights::Storage::fp8_e4m3>, grid,
-                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+            launch_fmt(std::integral_constant<weights::Storage, weights::Storage::fp8_e4m3>{});
             return;
         default:
             SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
