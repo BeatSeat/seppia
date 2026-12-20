@@ -1046,7 +1046,9 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
-            .measured_decode_ms = measured_decode_ms_,
+            // Decode is piggybacked INSIDE this single mixed forward pass (~2ms marginal cost),
+            // not executed serially after prefill — do not over-shrink prefill chunks!
+            .measured_decode_ms = 2.0,
             .vision_tile_px = runtime_.vision_tile_px(),
         }),
         batch_spec_.packed_prefill_cap_tokens);
@@ -1199,7 +1201,9 @@ void Loop::step_mixed_batch(std::size_t leader_idx) {
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
-            .measured_decode_ms = measured_decode_ms_,
+            // Decode is piggybacked INSIDE this single mixed forward pass (~2ms marginal cost),
+            // not executed serially after prefill — do not over-shrink prefill chunks!
+            .measured_decode_ms = 2.0,
             .vision_tile_px = runtime_.vision_tile_px(),
         }),
         cap_for_prefill);
