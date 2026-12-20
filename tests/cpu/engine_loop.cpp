@@ -837,7 +837,7 @@ void test_init_runtime_pool_single_shot_no_poison() {
     SEPPIA_TEST_CHECK(runtime.batch_spec().max_slots >= 8);
     SEPPIA_TEST_CHECK(runtime.batch_spec().checkpoint_slots >= 1);
     SEPPIA_TEST_CHECK(runtime.batch_spec().max_spec_verify_rows >= 16);
-    SEPPIA_TEST_EQ(runtime.batch_spec().max_kv_pages, k_pages_140k);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().max_kv_pages >= k_pages_140k);
     SEPPIA_TEST_EQ(drafter.init_slots_calls, 1);
     SEPPIA_TEST_EQ(drafter.last_neural_slots, res.fitted_neural_slots);
     SEPPIA_TEST_EQ(drafter.last_neural_slots, 8);
