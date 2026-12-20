@@ -173,7 +173,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
                 const int32_t* const bt =
                     p.block_tables + static_cast<int64_t>(slot_id) * p.max_pages_per_slot;
                 const int lp = pos0 >> 4;
-                const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+                const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : -1;
+                if (phys >= 0) {
                 const int sub = pos0 & 15;
                 const int64_t sub_off = (static_cast<int64_t>(sub) * k_hkv + g) * k_d;
                 if constexpr (IsFp8) {
@@ -200,6 +201,7 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
                         sub_off;
                     store_bf16x4(kd + 4 * lane, kf);
                     store_bf16x4(vd + 4 * lane, vf);
+                }
                 }
             } else {
                 const int rslot = pos0 & (k_window - 1);
@@ -261,7 +263,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
                 vf[0] = v4.x; vf[1] = v4.y; vf[2] = v4.z; vf[3] = v4.w;
             } else {
                 const int lp = idx >> 4;
-                const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+                const int raw_pp = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+                const int phys = raw_pp >= 0 ? raw_pp : 0;
                 const int64_t sub_off = (static_cast<int64_t>(idx & 15) * k_hkv + g) * k_d;
                 if constexpr (IsFp8) {
                     const auto* const kc =
@@ -449,7 +452,8 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
         eval_conv_and_norm_warp<true>(proj_row, p.v_conv, conv_v, g, 1, !p.read_only_verify, lane,
                                       vf);
         const int lp = pos0 >> 4;
-        const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+        const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : -1;
+        if (phys >= 0) {
         const int sub = pos0 & 15;
         char* const k_blk = static_cast<char*>(p.k_cache) +
                             static_cast<int64_t>(phys) * p.k_page_stride_bytes +
@@ -459,6 +463,7 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
                             static_cast<int64_t>(g) * Codec::k_val_block_bytes;
         Codec::pack_k_warp(kf, lane, sub, k_blk);
         Codec::pack_v_warp(vf, lane, sub, v_blk);
+        }
     }
     __syncthreads();
 
@@ -478,7 +483,8 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
     const uint64_t pol = l2::policy<l2::Evict::first>();
 
     for (int bi = warp; bi < nb; bi += k_pg_nw) {
-        const int phys = (bi < p.max_pages_per_slot) ? bt[bi] : 0;
+        const int raw_pp = (bi >= 0 && bi < p.max_pages_per_slot) ? bt[bi] : 0;
+        const int phys = raw_pp >= 0 ? raw_pp : 0;
         const char* const kb = static_cast<const char*>(p.k_cache) +
                                static_cast<int64_t>(phys) * p.k_page_stride_bytes +
                                static_cast<int64_t>(g) * Codec::k_key_block_bytes;
@@ -706,7 +712,8 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
             load_bf16x4(v_win + off + 4 * lane, vf);
         } else {
             const int lp = tok >> 4;
-            const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+            const int raw_pp = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+            const int phys = raw_pp >= 0 ? raw_pp : 0;
             const int sub = tok & 15;
             const auto* const kc = static_cast<const char*>(p.k_cache) +
                                    static_cast<int64_t>(phys) * p.k_page_stride_bytes +

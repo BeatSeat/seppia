@@ -517,6 +517,8 @@ class LiveEngine final : public Engine {
             if (!store_ || !runtime_) return false;
             const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
             if (need_bytes == 0) return false;
+            park_handoff_ev_.record(runtime_->stream());
+            park_handoff_ev_.wait(aux_park_stream_.get());
             const bool restored = store_->restore_chunked(
                 store_id, need_bytes,
                 [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,

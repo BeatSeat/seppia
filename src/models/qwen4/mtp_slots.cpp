@@ -149,7 +149,8 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
         const bool prev_graphs = graphs_enabled_;
         bind_slot_bank(s.slot_id);
         if (s.slot_id > 0) graphs_enabled_ = false;
-        finish_round(accepted_token_ids.subspan(off, cnt), nullptr, taps_ptr, s.start_pos, stream);
+        finish_round(accepted_token_ids.subspan(off, cnt > 0 ? cnt - 1 : 0), nullptr, taps_ptr,
+                     s.start_pos, stream);
         graphs_enabled_ = prev_graphs;
         bind_slot_bank(0);
     }

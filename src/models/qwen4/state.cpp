@@ -613,6 +613,7 @@ int Qwen4Runtime::grow_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
     if (target_tokens > state_->mapped_ctx) {
+        clear_all_graphs();
         grow_kv_mapped(target_tokens);
     }
     state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
@@ -923,6 +924,19 @@ void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
         flush_pending_gdn_if_needed(s);
     }
     cuda::unpack_segments_window(state_->park_dma, segs, src_dev, src_bytes, byte_offset, s);
+    if (state_slot.has_value()) {
+        const int slot = resolve_phys_slot(*state_, *state_slot);
+        const std::size_t conv_b =
+            static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            const std::size_t off =
+                static_cast<std::size_t>(slot) *
+                static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+            CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off, state_->gdn_conv[0][gi] + off,
+                                       conv_b, cudaMemcpyDeviceToDevice, s));
+        }
+    }
 }
 
 }  // namespace seppia::models::qwen4

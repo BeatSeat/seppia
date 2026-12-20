@@ -3204,8 +3204,13 @@ template <CodebookFmt Fmt>
 __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pred_data,
                                                     const void* __restrict__ pred_scales,
                                                     const __nv_bfloat16* __restrict__ h_sel,
-                                                    int32_t pred_tok, std::size_t h_off, int rank,
-                                                    int tid, float* __restrict__ sm_ph) {
+                                                    int32_t pred_tok, int pred_vocab,
+                                                    std::size_t h_off, int rank, int tid,
+                                                    float* __restrict__ sm_ph) {
+    if (pred_tok < 0 || pred_tok >= pred_vocab) {
+        for (int r = tid; r < rank; r += 512) sm_ph[r] = 0.0f;
+        return;
+    }
     if ((rank & 7) == 0) {
         if constexpr (Fmt == CodebookFmt::int8) {
             const float ps =
@@ -3284,7 +3289,8 @@ template <CodebookFmt Fmt>
 __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_data,
                                                const void* __restrict__ succ_scales,
                                                const float* __restrict__ sm_ph, int32_t cand_tok,
-                                               int rank, int lane) {
+                                               int succ_vocab, int rank, int lane) {
+    if (cand_tok < 0 || cand_tok >= succ_vocab) return -INFINITY;
     float acc = 0.0f;
     if ((rank & 7) == 0) {
         if constexpr (Fmt == CodebookFmt::int8) {
@@ -3401,7 +3407,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
                      const void* __restrict__ succ_scales, const int32_t* __restrict__ anchor_dev,
                      int32_t anchor_scalar, const float* __restrict__ temp_dev, float temp_scalar,
-                     int slots, int top_k, int rank, float post_softcap,
+                     int slots, int top_k, int rank, int pred_vocab, int succ_vocab,
+                     float post_softcap,
                      int32_t* __restrict__ draft_tokens_out, int32_t* __restrict__ draft_count_out,
                      float* __restrict__ draft_confidences_out, float conf_threshold,
                      const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
@@ -3435,13 +3442,15 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         __syncthreads();
         const int32_t pred_tok = sm_pred_tok;
         const std::size_t h_off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(rank);
-        load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+        load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, pred_vocab, h_off, rank,
+                                 tid, sm_ph);
         __syncthreads();
 
         const std::size_t c_base = static_cast<std::size_t>(slot) * static_cast<std::size_t>(top_k);
         for (int c = warp; c < top_k; c += k_warps) {
             const int32_t cand_tok = pdl_ldg_dep_i32(cand_ids + c_base + static_cast<std::size_t>(c));
-            const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok, rank, lane);
+            const float dot =
+                dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok, succ_vocab, rank, lane);
             if (lane == 0) {
                 float s = pdl_ldg_dep_f32(unary_logits + c_base + static_cast<std::size_t>(c)) + dot;
                 if (post_softcap > 0.0f) s = post_softcap * tanhf(s / post_softcap);
@@ -3644,7 +3653,8 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
                      const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
                      const void* __restrict__ succ_scales, DeviceParams* __restrict__ params,
-                     int top_k, int rank, float post_softcap, uint32_t zero_opaque) {
+                     int top_k, int rank, int pred_vocab, int succ_vocab, float post_softcap,
+                     uint32_t zero_opaque) {
     constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
     constexpr int k_evict_nodes = 5;
     constexpr int k_slots = k_nodes - 1;
@@ -3736,13 +3746,15 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         for (int s = 0; s < k_slots; ++s) {
             const int32_t pred_tok = sm_raw_tok[s];
             const std::size_t h_off = static_cast<std::size_t>(s) * static_cast<std::size_t>(rank);
-            load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+            load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, pred_vocab, h_off,
+                                     rank, tid, sm_ph);
             __syncthreads();
             if (warp < top_k) {
                 const std::size_t c_idx = static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
                                           static_cast<std::size_t>(warp);
                 const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
-                                                     pdl_ldg_dep_i32(cand_ids + c_idx), rank, lane);
+                                                     pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
+                                                     rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
@@ -3797,14 +3809,16 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             const int s = static_cast<int>(sm_raw_dep[u]);
             const int32_t pred_tok = sm_raw_tok[u];
             const std::size_t h_off = static_cast<std::size_t>(s) * static_cast<std::size_t>(rank);
-            load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+            load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, pred_vocab, h_off,
+                                     rank, tid, sm_ph);
             __syncthreads();
 
             if (warp < top_k) {
                 const std::size_t c_idx = static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
                                           static_cast<std::size_t>(warp);
                 const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
-                                                     pdl_ldg_dep_i32(cand_ids + c_idx), rank, lane);
+                                                     pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
+                                                     rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
@@ -4002,7 +4016,8 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
                           const void* __restrict__ succ_data,
                           const void* __restrict__ succ_scales,
                           BatchDeviceParams* __restrict__ params, int draft_slots_per_req,
-                          int top_k, int rank, float post_softcap, uint32_t zero_opaque) {
+                          int top_k, int rank, int pred_vocab, int succ_vocab, float post_softcap,
+                          uint32_t zero_opaque) {
     constexpr int k_warps = 16;
     const int bi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -4030,14 +4045,16 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
         const int32_t pred_tok = sm_pred_tok;
         const int global_row = bi * draft_slots_per_req + s;
         const std::size_t h_off = static_cast<std::size_t>(global_row) * static_cast<std::size_t>(rank);
-        load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+        load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, pred_vocab, h_off, rank,
+                                 tid, sm_ph);
         __syncthreads();
 
         const std::size_t c_base =
             static_cast<std::size_t>(global_row) * static_cast<std::size_t>(top_k);
         for (int c = warp; c < top_k; c += k_warps) {
             const int32_t cand_tok = pdl_ldg_dep_i32(cand_ids + c_base + static_cast<std::size_t>(c));
-            const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok, rank, lane);
+            const float dot =
+                dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok, succ_vocab, rank, lane);
             if (lane == 0) {
                 float sc = pdl_ldg_dep_f32(unary_logits + c_base + static_cast<std::size_t>(c)) + dot;
                 if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
@@ -5086,7 +5103,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
         CUDA_CHECK(pdl_launch(selector_walk_kernel<k_fmt>, dim3(1), dim3(512), 0, stream, pdl,
                               cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
                               succ_codebook.data, ss, anchor_dev, anchor_token, temperature_dev,
-                              temperature, slots, top_k, rank, post_softcap, draft_tokens_out,
+                              temperature, slots, top_k, rank, pred_codebook.rows,
+                              succ_codebook.rows, post_softcap, draft_tokens_out,
                               draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
                               top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out,
                               step_cost_ratio, c0_ratio, 0u));
@@ -5109,7 +5127,8 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
         constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         CUDA_CHECK(pdl_launch(selector_tree_kernel<k_fmt>, dim3(1), dim3(512), 0, stream, pdl,
                               cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
-                              succ_codebook.data, ss, params_dev, top_k, rank, post_softcap, 0u));
+                              succ_codebook.data, ss, params_dev, top_k, rank, pred_codebook.rows,
+                              succ_codebook.rows, post_softcap, 0u));
     });
 }
 
@@ -5132,7 +5151,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                               dim3(static_cast<unsigned>(num_slots)), dim3(512), 0, stream, pdl,
                               cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
                               succ_codebook.data, ss, params_dev, draft_slots_per_req, top_k, rank,
-                              post_softcap, 0u));
+                              pred_codebook.rows, succ_codebook.rows, post_softcap, 0u));
     });
 }
 

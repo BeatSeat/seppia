@@ -17,9 +17,12 @@ constexpr int k_append_nt = k_append_nw * 32;
 
 __device__ __forceinline__ int64_t qsa_map_tok64(const int32_t* __restrict__ bt, int max_pages,
                                                  int64_t tok) {
+    if (tok < 0) return -1;
     if (bt == nullptr) return tok;
     const int lp = static_cast<int>(tok >> 4);
-    const int pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    if (lp < 0 || lp >= max_pages) return -1;
+    const int pp = __ldg(bt + lp);
+    if (pp < 0) return -1;
     return (static_cast<int64_t>(pp) << 4) | (tok & 15);
 }
 
@@ -263,6 +266,7 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
             const int tok = item / kv_heads;
             const int g = item % kv_heads;
             const int64_t ptok = qsa_map_tok64(block_table, max_pages, p0 + tok);
+            if (ptok < 0) continue;
             const std::size_t src_off =
                 (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_head_dim;
             const std::size_t dst_off =

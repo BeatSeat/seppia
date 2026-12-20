@@ -61,6 +61,7 @@ enum class MtpGraphMode : uint8_t {
 struct MtpGraphKey {
     MtpGraphMode mode = MtpGraphMode::advance_full;
     int accepted = 0;
+    int anchor_row = 0;
     int steps = 0;
     int draft_vocab = 0;
     const void* taps_ptr = nullptr;
@@ -184,7 +185,8 @@ class MtpDrafter final : public draft::Drafter {
     int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_pos0,
                         int chain_pos0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
                         const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
-                        float temperature, uint64_t seed, float* out_conf, Stream stream);
+                        int anchor_row, float temperature, uint64_t seed, float* out_conf,
+                        Stream stream);
     void emit_chain(nn::Ctx& c, int start_step, int end_step,
                     nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
                     bool stochastic) const;

@@ -56,7 +56,8 @@ __device__ __forceinline__ int qsa_map_pool_block(const int32_t* __restrict__ bl
                                                   int b) {
     if (block_table == nullptr) return b;
     const int lp = b >> bpp_shift;
-    const int phys_page = (lp >= 0 && lp < max_pages) ? __ldg(block_table + lp) : 0;
+    const int raw_pp = (lp >= 0 && lp < max_pages) ? __ldg(block_table + lp) : 0;
+    const int phys_page = raw_pp >= 0 ? raw_pp : 0;
     return (phys_page << bpp_shift) | (b & bpp_mask);
 }
 

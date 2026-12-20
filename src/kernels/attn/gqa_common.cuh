@@ -23,7 +23,8 @@ __device__ __forceinline__ int gqa_map_tok(const int32_t* __restrict__ bt, int m
                                            int tok) {
     if (bt == nullptr) return tok;
     const int lp = tok >> 4;
-    const int pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int raw_pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int pp = raw_pp >= 0 ? raw_pp : 0;
     return (pp << 4) | (tok & 15);
 }
 
@@ -31,14 +32,36 @@ __device__ __forceinline__ int64_t gqa_map_tok64(const int32_t* __restrict__ bt,
                                                  int64_t tok) {
     if (bt == nullptr) return tok;
     const int lp = static_cast<int>(tok >> 4);
-    const int pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int raw_pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int pp = raw_pp >= 0 ? raw_pp : 0;
+    return (static_cast<int64_t>(pp) << 4) | (tok & 15);
+}
+
+__device__ __forceinline__ int64_t gqa_map_tok64_checked(const int32_t* __restrict__ bt,
+                                                         int max_pages, int64_t tok) {
+    if (tok < 0) return -1;
+    if (bt == nullptr) return tok;
+    const int lp = static_cast<int>(tok >> 4);
+    if (lp < 0 || lp >= max_pages) return -1;
+    const int pp = __ldg(bt + lp);
+    if (pp < 0) return -1;
     return (static_cast<int64_t>(pp) << 4) | (tok & 15);
 }
 
 __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int max_pages,
                                              int bi) {
     if (bt == nullptr) return bi;
-    return (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
+    const int raw_pp = (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
+    return raw_pp >= 0 ? raw_pp : 0;
+}
+
+__device__ __forceinline__ int gqa_map_block_checked(const int32_t* __restrict__ bt, int max_pages,
+                                                     int bi) {
+    if (bi < 0) return -1;
+    if (bt == nullptr) return bi;
+    if (bi >= max_pages) return -1;
+    const int pp = __ldg(bt + bi);
+    return pp >= 0 ? pp : -1;
 }
 
 enum class GqaKvKind : int { bf16 = 0, fp8 = 1, seal = 2 };

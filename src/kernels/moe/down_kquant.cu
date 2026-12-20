@@ -82,23 +82,29 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const std::size_t row_off = static_cast<std::size_t>(row_i);
     const uint64_t pol = l2::policy<E>();
 
-    auto load_slot = [&](int slot) {
+    auto load_slot = [&](int slot, int& out_e) {
         const int e = pdl_load_gpu_relaxed_i32(idx + slot);
+        out_e = e;
+        if (e < 0) return Sb256Raw8L<k_fmt>{};
         const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
 
-    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw);
+    int nxt_e = -1;
+    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw, nxt_e);
     pdl_wait();
     float acc = 0.0f;
 #pragma unroll
     for (int step = 0; step < k_steps; ++step) {
         const int slot = slot_grp * (2 * k_steps) + 2 * step + hw;
+        const int cur_e = nxt_e;
         const Sb256Raw8L<k_fmt> cur = nxt;
-        if (step + 1 < k_steps) nxt = load_slot(slot + 2);
+        if (step + 1 < k_steps) nxt = load_slot(slot + 2, nxt_e);
         const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, 0xFFFFFFFFu);
-        float dot =
-            dot_kquant_8l_bf16<k_fmt>(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
+        float dot = (cur_e >= 0)
+                        ? dot_kquant_8l_bf16<k_fmt>(dec, sb, l8,
+                                                    act + static_cast<std::size_t>(slot) * kI)
+                        : 0.0f;
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
@@ -154,12 +160,18 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
 
     const std::size_t row_off = static_cast<std::size_t>(tile) * k_rows + warp;
     Sb256Raw8L<k_fmt> pref[4];
+    int pref_e[4];
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
         const int e = pdl_load_gpu_relaxed_i32(idx + slot);
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
-        pref[step] = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
+        pref_e[step] = e;
+        if (e >= 0) {
+            const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
+            pref[step] = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
+        } else {
+            pref[step] = Sb256Raw8L<k_fmt>{};
+        }
     }
 
     pdl_wait();
@@ -174,8 +186,10 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
         const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(pref[step], l8, sb_base, 0xFFFFFFFFu);
-        float dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
-            dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
+        float dot = (pref_e[step] >= 0)
+                        ? dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
+                              dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0])
+                        : 0.0f;
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);

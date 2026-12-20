@@ -193,19 +193,21 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (u < u_count) {
             const int e = uexp[u];
-            const std::size_t row0 = static_cast<std::size_t>(e) * k_r + tile * k_tile + g;
-            const std::size_t row1 = row0 + 8;
-            uint32_t a0[16];
-            uint32_t a1[16];
-            decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, c, a0);
-            decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, c, a1);
+            if (e >= 0) {
+                const std::size_t row0 = static_cast<std::size_t>(e) * k_r + tile * k_tile + g;
+                const std::size_t row1 = row0 + 8;
+                uint32_t a0[16];
+                uint32_t a1[16];
+                decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, c, a0);
+                decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, c, a1);
 
-            uint32_t xv[16];
-            load_act_chunk_or_zero<true, kI>(act, umask[u], g, m, c, xv);
+                uint32_t xv[16];
+                load_act_chunk_or_zero<true, kI>(act, umask[u], g, m, c, xv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
-                mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
+                    mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
+                }
             }
         }
         reduce_down_par_tile<D::k_down_groups, D::k_down_warps>(warp, lane, g, t, base, u_count,
@@ -437,6 +439,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
             for (int k = 0; k < top_k; ++k) {
                 const int sl = mi * top_k + k;
                 const int e = pdl_load_dep_i32(idx + sl);
+                if (e < 0) continue;
                 const float wk = pdl_load_dep_f32(wts + sl);
                 const std::size_t row = static_cast<std::size_t>(e) * hidden + ch;
                 const uint16_t* a_row = act + static_cast<std::size_t>(sl) * inter;

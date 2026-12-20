@@ -42,6 +42,16 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     const int target_pages =
         std::max(1, math::ceil_div(std::max(page_tokens, in.target_ctx_tokens), page_tokens));
     int reserved_pages = target_pages;
+    if (req_slots > 1 && sp.kv_page_bytes > 0) {
+        const std::size_t multi_kv_budget = avail_vram / 2;
+        const std::size_t max_multi_pages = 65536u;  // 1,048,576 shared KV tokens (4x 262K)
+        const std::size_t want_multi = std::min(
+            max_multi_pages,
+            static_cast<std::size_t>(req_slots) * static_cast<std::size_t>(target_pages));
+        const std::size_t fit_multi = multi_kv_budget / sp.kv_page_bytes;
+        const int scaled = static_cast<int>(std::min(want_multi, fit_multi));
+        if (scaled > reserved_pages) reserved_pages = scaled;
+    }
     if (sp.max_kv_pages > 0) reserved_pages = std::min(reserved_pages, sp.max_kv_pages);
 
     const std::size_t target_kv_bytes =

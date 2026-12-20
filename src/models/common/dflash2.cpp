@@ -1337,22 +1337,29 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
 }
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                         int max_chunk_rows) {
+                                         const gpu::Facts* facts, int max_chunk_rows) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    const int q_dim = cfg.q_dim();
+    const weights::DenseFormat ctx_proj_fmt =
+        (weight_format == weights::DenseFormat::int8 && facts != nullptr && facts->has_fp8 &&
+         (tap_cols % 16) == 0 && (hidden % 16) == 0 && (q_dim % 16) == 0 && (kv_dim % 16) == 0)
+            ? weights::DenseFormat::fp8
+            : weight_format;
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
         LayerWeights& ly = layers[static_cast<std::size_t>(l)];
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
-        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, nullptr, nullptr);
+        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, ctx_proj_fmt, facts, nullptr);
     }
 
     CommitView cv{};
     cv.cfg = &cfg;
     cv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
-    cv.fc = make_linear_desc(hidden, cfg.num_taps() * hidden, weight_format, nullptr, nullptr);
+    cv.fc = make_linear_desc(hidden, tap_cols, ctx_proj_fmt, facts, nullptr);
     cv.hidden_norm = {nullptr, cfg.rms_norm_eps};
     cv.layers = layers;
 
@@ -1469,8 +1476,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     std::size_t commit_ws = 0;
     for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
         if (cw <= k_ctx_chunk_rows) {
-            commit_ws =
-                std::max(commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw));
+            commit_ws = std::max(
+                commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, &facts_, cw));
         }
     }
     scratch_bytes_ = std::max(draft_ws, commit_ws);

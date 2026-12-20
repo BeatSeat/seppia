@@ -30,6 +30,13 @@ inline int64_t resolve_aux_stride(int kv_heads, int head_dim, int64_t s) noexcep
     return static_cast<int64_t>(kv_heads) * static_cast<int64_t>(gqa_seal_aux_block_bytes(head_dim));
 }
 
+__device__ __forceinline__ int safe_bt_page(const int32_t* __restrict__ bt, int max_pages,
+                                            int lp) {
+    if (lp < 0 || lp >= max_pages) return 0;
+    const int p = __ldg(bt + lp);
+    return p >= 0 ? p : 0;
+}
+
 
 template <class Tag>
 __device__ __forceinline__ void stage_paged_q_row(uint16_t* s_q, int r, int q_local, int gqa, int g,
@@ -89,7 +96,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             if (tok >= 0) {
                 const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_page = safe_bt_page(bt, max_pages, lp);
                 const int sub = tok & 15;
                 const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + c * 16;
                 const auto* const kc =
@@ -128,7 +135,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             if (tok >= 0) {
                 const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_page = safe_bt_page(bt, max_pages, lp);
                 const int sub = tok & 15;
                 const int64_t sub_off =
                     (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + lane * 8;
@@ -158,7 +165,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 t3 == t0 + 3 && (t0 & 15) <= 12) {
                 constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(2 * 256 + 32);
                 const int lp = t0 >> 4;
-                const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_bi = safe_bt_page(bt, max_pages, lp);
                 const int slot0 = t0 & 15;
                 const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
                 const int64_t hb1 = hb0 + 1;
@@ -217,7 +224,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 gqa_tc_store_bf16x8_as_f16(s_v, row, lane, rv);
             } else {
                 const int lp = tok >> 4;
-                const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_bi = safe_bt_page(bt, max_pages, lp);
                 const int slot = tok & 15;
                 const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
                 const int64_t hb1 = hb0 + 1;
@@ -428,7 +435,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
                 constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
                 const int lp = tok0 >> 4;
-                const int phys_bi = (lp >= 0 && lp < args.max_pages_per_slot) ? bt[lp] : 0;
+                const int phys_bi = safe_bt_page(bt, args.max_pages_per_slot, lp);
                 const int half = warp >> 1;
                 const int sub_w = warp & 1;
                 const char* const k_page = static_cast<const char*>(args.k_cache) +
@@ -741,7 +748,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (tok < s_hi) {
                 const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_page = safe_bt_page(bt, max_pages, lp);
                 const int sub = tok & 15;
                 const int64_t sub_off =
                     (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + c * 8;
@@ -775,7 +782,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (tok < s_hi) {
             const int lp = tok >> 4;
-            const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+            const int phys_page = safe_bt_page(bt, max_pages, lp);
             const int sub = tok & 15;
             const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + c * 16;
             const auto* const src =
@@ -814,7 +821,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
                                            *reinterpret_cast<const uint4*>(ptr + 8 * lane));
             } else {
                 const int lp = tok >> 4;
-                const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_bi = safe_bt_page(bt, max_pages, lp);
                 const int slot = tok & 15;
                 const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
                 const int64_t hb1 = hb0 + 1;
@@ -884,14 +891,16 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
     const int eff_splits = (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
     if (splits > 1 && sp >= eff_splits) {
-        if (warp < slot_m && lane < 8) {
-            const int q_local = q_group * 8 + lane;
-            if (q_local < gqa) {
-                const int hq = g * gqa + q_local;
-                const std::size_t slot =
-                    static_cast<std::size_t>((row0 + warp) * q_heads + hq) * splits + sp;
-                gqa_partial_ml_ptr(partials, args.max_rows, q_heads, splits)[slot] =
-                    make_float2(k_neg_init, 0.0f);
+        for (int local_r = warp; local_r < slot_m; local_r += k_dm_nw) {
+            if (lane < 8) {
+                const int q_local = q_group * 8 + lane;
+                if (q_local < gqa) {
+                    const int hq = g * gqa + q_local;
+                    const std::size_t slot =
+                        static_cast<std::size_t>((row0 + local_r) * q_heads + hq) * splits + sp;
+                    gqa_partial_ml_ptr(partials, args.max_rows, q_heads, splits)[slot] =
+                        make_float2(k_neg_init, 0.0f);
+                }
             }
         }
         pdl_launch_dependents();
@@ -902,15 +911,6 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
     auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
     const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
-
-    if (warp < slot_m) {
-        uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
-        for (int r = 0; r < 8; ++r) {
-            stage_paged_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + warp, q_heads, q_ptr,
-                                   lane);
-        }
-    }
-    __syncthreads();
 
     const int32_t* const bt =
         args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot;
@@ -939,108 +939,122 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int chunk = (((max_ctx + eff_splits - 1) / eff_splits) + 15) & ~15;
     const int s_lo = sp * chunk;
     const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
-    const int my_ctx = pos0 + warp + 1;
-    const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
-    const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
 
-    float o[k_gqa_d / 16][4];
-#pragma unroll
-    for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
-        o[d_t][0] = o[d_t][1] = o[d_t][2] = o[d_t][3] = 0.0f;
-    }
-    float m0 = -INFINITY;
-    float m1 = -INFINITY;
-    float l0 = 0.0f;
-    float l1 = 0.0f;
-
-#pragma unroll 1
-    for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
-        stage_tc_dense_kv_paged_cta<Tag, false>(
-            s_k, args.k_cache, args.aux_cache, args.k_page_stride_bytes, args.aux_page_stride_bytes,
-            k_sink, k_win, seal_stash, bt, args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0,
-            row0, boundary, s_lut, tid, warp, lane);
-        if constexpr (!Tag::k_is_seal) {
-            stage_tc_dense_kv_paged_cta<Tag, true>(
-                s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
-                args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt, args.max_pages_per_slot,
-                kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut, tid, warp, lane);
+    for (int r_base = 0; r_base < slot_m; r_base += k_dm_nw) {
+        const int local_r = r_base + warp;
+        const bool has_row = (local_r < slot_m);
+        if (has_row) {
+            uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+            for (int r = 0; r < 8; ++r) {
+                stage_paged_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + local_r, q_heads,
+                                       q_ptr, lane);
+            }
         }
         __syncthreads();
 
-        const bool active_tile = (warp < slot_m && t0 < my_lim);
-        uint32_t pb0 = 0u;
-        uint32_t pb1 = 0u;
-        if (active_tile) {
-            float s[4];
-            gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
-            const bool v0 = (t0 + gid) < my_lim;
-            const bool v1 = (t0 + gid + 8) < my_lim;
-            gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
-        }
+        const int my_ctx = pos0 + local_r + 1;
+        const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
+        const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
 
-        if constexpr (Tag::k_is_seal) {
-            __syncthreads();
-            stage_tc_dense_kv_paged_cta<Tag, true>(
-                s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
-                args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt, args.max_pages_per_slot,
-                kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut, tid, warp, lane);
-            __syncthreads();
-        }
-
-        if (active_tile) gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
-        if (t0 + k_dm_tile < s_hi) __syncthreads();
-    }
-
-    if (warp < slot_m) {
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
-    }
-    __syncthreads();
-    if (warp >= slot_m) {
-        pdl_launch_dependents();
-        return;
-    }
-
-    const int my_row = row0 + warp;
-    float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * k_gqa_d;
-#pragma unroll 1
-    for (int pair = 0; pair < 4; ++pair) {
-        if (t4 == pair) {
+        float o[k_gqa_d / 16][4];
 #pragma unroll
-            for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
-                s_out_w[d_t * 16 + gid] = o[d_t][0];
-                s_out_w[d_t * 16 + gid + 8] = o[d_t][2];
-                s_out_w[k_gqa_d + d_t * 16 + gid] = o[d_t][1];
-                s_out_w[k_gqa_d + d_t * 16 + gid + 8] = o[d_t][3];
+        for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
+            o[d_t][0] = o[d_t][1] = o[d_t][2] = o[d_t][3] = 0.0f;
+        }
+        float m0 = -INFINITY;
+        float m1 = -INFINITY;
+        float l0 = 0.0f;
+        float l1 = 0.0f;
+
+#pragma unroll 1
+        for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            stage_tc_dense_kv_paged_cta<Tag, false>(
+                s_k, args.k_cache, args.aux_cache, args.k_page_stride_bytes,
+                args.aux_page_stride_bytes, k_sink, k_win, seal_stash, bt, args.max_pages_per_slot,
+                kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut, tid, warp, lane);
+            if constexpr (!Tag::k_is_seal) {
+                stage_tc_dense_kv_paged_cta<Tag, true>(
+                    s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
+                    args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut,
+                    tid, warp, lane);
+            }
+            __syncthreads();
+
+            const bool active_tile = (has_row && t0 < my_lim);
+            uint32_t pb0 = 0u;
+            uint32_t pb1 = 0u;
+            if (active_tile) {
+                float s[4];
+                gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
+                const bool v0 = (t0 + gid) < my_lim;
+                const bool v1 = (t0 + gid + 8) < my_lim;
+                gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+            }
+
+            if constexpr (Tag::k_is_seal) {
+                __syncthreads();
+                stage_tc_dense_kv_paged_cta<Tag, true>(
+                    s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
+                    args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut,
+                    tid, warp, lane);
+                __syncthreads();
+            }
+
+            if (active_tile) gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
+            if (t0 + k_dm_tile < s_hi) __syncthreads();
+        }
+
+        if (has_row) {
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+        }
+        __syncthreads();
+        if (has_row) {
+            const int my_row = row0 + local_r;
+            float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * k_gqa_d;
+#pragma unroll 1
+            for (int pair = 0; pair < 4; ++pair) {
+                if (t4 == pair) {
+#pragma unroll
+                    for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
+                        s_out_w[d_t * 16 + gid] = o[d_t][0];
+                        s_out_w[d_t * 16 + gid + 8] = o[d_t][2];
+                        s_out_w[k_gqa_d + d_t * 16 + gid] = o[d_t][1];
+                        s_out_w[k_gqa_d + d_t * 16 + gid + 8] = o[d_t][3];
+                    }
+                }
+                __syncwarp();
+
+                const float m_pair[2] = {__shfl_sync(0xFFFFFFFFu, m0, pair),
+                                         __shfl_sync(0xFFFFFFFFu, m1, pair)};
+                const float l_pair[2] = {__shfl_sync(0xFFFFFFFFu, l0, pair),
+                                         __shfl_sync(0xFFFFFFFFu, l1, pair)};
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int r = pair * 2 + sub;
+                    const int q_local = q_group * 8 + r;
+                    if (q_local >= gqa) continue;
+                    const float* const row_o = s_out_w + sub * k_gqa_d;
+                    const float4 f0 = *reinterpret_cast<const float4*>(row_o + 4 * lane);
+                    const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
+                    float o0[4] = {f0.x, f0.y, f0.z, f0.w};
+                    float o1[4] = {f1.x, f1.y, f1.z, f1.w};
+                    gqa_emit_out_or_partial<Tag::k_is_seal>(
+                        splits, sp, my_row, g * gqa + q_local, q_heads, args.max_rows,
+                        static_cast<const uint16_t*>(args.gate), args.gate_head_stride,
+                        args.gate_row_stride, partials, static_cast<uint16_t*>(args.out), o0, o1,
+                        m_pair[sub], l_pair[sub], lane);
+                }
+                __syncwarp();
             }
         }
-        __syncwarp();
-
-        const float m_pair[2] = {__shfl_sync(0xFFFFFFFFu, m0, pair),
-                                 __shfl_sync(0xFFFFFFFFu, m1, pair)};
-        const float l_pair[2] = {__shfl_sync(0xFFFFFFFFu, l0, pair),
-                                 __shfl_sync(0xFFFFFFFFu, l1, pair)};
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int r = pair * 2 + sub;
-            const int q_local = q_group * 8 + r;
-            if (q_local >= gqa) continue;
-            const float* const row_o = s_out_w + sub * k_gqa_d;
-            const float4 f0 = *reinterpret_cast<const float4*>(row_o + 4 * lane);
-            const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
-            float o0[4] = {f0.x, f0.y, f0.z, f0.w};
-            float o1[4] = {f1.x, f1.y, f1.z, f1.w};
-            gqa_emit_out_or_partial<Tag::k_is_seal>(
-                splits, sp, my_row, g * gqa + q_local, q_heads, args.max_rows,
-                static_cast<const uint16_t*>(args.gate), args.gate_head_stride,
-                args.gate_row_stride, partials, static_cast<uint16_t*>(args.out), o0, o1,
-                m_pair[sub], l_pair[sub], lane);
-        }
-        __syncwarp();
+        if (r_base + k_dm_nw < slot_m) __syncthreads();
     }
     pdl_launch_dependents();
 }

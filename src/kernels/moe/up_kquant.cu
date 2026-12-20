@@ -243,7 +243,7 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 
     pdl_wait();
     const int e = pdl_load_dep_i32(idx + slot);
-    const std::size_t ebase = static_cast<std::size_t>(e) * (2 * kI);
+    const std::size_t ebase = (e >= 0 ? static_cast<std::size_t>(e) : 0u) * (2 * kI);
     auto gate_row = [&](int col) -> std::size_t {
         return k_split ? (ebase + col) : (ebase + 2 * col);
     };
@@ -252,7 +252,7 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     };
 
     Sb256Raw4L<k_fmt> r_gate{};
-    if (task0 < k_total_tasks) {
+    if (e >= 0 && task0 < k_total_tasks) {
         r_gate = load_sb256_raw_4l<k_fmt, E>(w + gate_row(task0 >> 3) * k_rb, sb, g, pol);
     }
 
@@ -268,6 +268,10 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 #pragma unroll 1
     for (int task = task0; task < k_total_tasks; task += stride) {
         const int col = task >> 3;
+        if (e < 0) {
+            if (lane == 0) out[static_cast<std::size_t>(slot) * kI + col] = 0u;
+            continue;
+        }
         const Sb256Raw4L<k_fmt> r_up =
             load_sb256_raw_4l<k_fmt, E>(w + up_row(col) * k_rb, sb, g, pol);
         const float dg = warp_sum(dot_sb256_4l_smem<k_fmt, k_blocks, k_need_sum>(

@@ -3275,9 +3275,12 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                              bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
                              bundle.contains(mtp_pfx + "nextn.hnorm.weight");
     } else {
-        w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
-                             bundle.contains("mtp.fc_hidden.weight") &&
-                             bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
+        const auto has_mtp_lin = [&](std::string_view stem) {
+            return bundle.contains(std::string(stem) + ".weight") ||
+                   model::detect_ct_nvfp4(bundle, stem).has_value();
+        };
+        w->has_mtp_tensors = has_mtp_lin("mtp.fc_embedding") && has_mtp_lin("mtp.fc_hidden") &&
+                             has_mtp_lin("mtp.layers.0.self_attn.q_proj");
         if (!w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
             for (const std::string_view n : bundle.names()) {
                 if ((n.starts_with("mtp.") || n.starts_with("model.mtp.")) &&

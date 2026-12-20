@@ -111,13 +111,7 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
     if (target_slots == moe_cache_live_slots) return false;
 
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
-        }
-        return false;
-    };
-    const bool was_active = any_active();
+    const int prev_live = moe_cache_live_slots;
 
     if (target_slots < moe_cache_live_slots) {
         for (LayerWeights& lw : layers) {
@@ -159,7 +153,7 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
         }
         moe_cache_live_slots = target_slots;
     }
-    return was_active != any_active();
+    return moe_cache_live_slots != prev_live;
 }
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
@@ -1002,6 +996,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     }
     state_->kv_reservoir.clear();
     state_->mapped_ctx = target_tokens;
+    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
     if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
         char msg[160];
         std::snprintf(msg, sizeof(msg),
@@ -1028,6 +1023,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
         (void)cuda::vmm_shrink_elastic(state_->qsa_pool_heaps[fi], b.pool, nullptr, res);
     }
     state_->mapped_ctx = target_tokens;
+    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
 
     if (!keep_for_moe) {
         state_->kv_reservoir.clear();
@@ -1135,7 +1131,8 @@ void Qwen4Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t),
                                    stream_.get()));
     }
-    if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
+    if (!state_->batch_pool_initialized && state_->kv_grow_active &&
+        state_->mapped_ctx > state_->init_mapped_ctx) {
         const bool need_moe_reclaim = weights_->moe_cache_slot_bytes > 0 &&
                                       weights_->moe_cache_live_slots < weights_->moe_cache_max_slots;
         bool low_free_vram = false;

@@ -994,7 +994,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         const bool adaptive = (steps > 1 && tau_ > 0.0f);
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
-            adaptive ? MtpGraphMode::propose_d1 : MtpGraphMode::propose_full, 0, init_steps,
+            adaptive ? MtpGraphMode::propose_d1 : MtpGraphMode::propose_full, 0, 0, init_steps,
             draft_vocab, nullptr, stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
@@ -1051,7 +1051,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         const bool adaptive = (steps > 1 && tau_ > 0.0f);
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
-            adaptive ? MtpGraphMode::advance_d1 : MtpGraphMode::advance_full, commit_acc,
+            adaptive ? MtpGraphMode::advance_d1 : MtpGraphMode::advance_full, commit_acc, accepted,
             init_steps, draft_vocab, hc_rows, stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
@@ -1097,7 +1097,8 @@ int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, bool stochastic, f
             cum_prob *= stochastic ? h_conf[0] : topk_peak_prob(h_conf, k_conf_top_k);
         }
         if (cum_prob < tau_) break;
-        const MtpGraphKey kj{MtpGraphMode::tail_after_d1, j, 1, draft_vocab, nullptr, stochastic};
+        const MtpGraphKey kj{MtpGraphMode::tail_after_d1, j, 0, 1, draft_vocab, nullptr,
+                             stochastic};
         replay_or_emit(draft_graphs_, kj, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_chain(c, j, j + 1, cur_hc, draft_vocab, stochastic);
@@ -1111,8 +1112,8 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
                                 int kv_pos0, int chain_pos0, int steps,
                                 nn::Tensor<const __nv_bfloat16> first_hc_in,
                                 const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode,
-                                const void* taps_key, float temperature, uint64_t seed,
-                                float* out_conf, Stream stream) {
+                                const void* taps_key, int anchor_row, float temperature,
+                                uint64_t seed, float* out_conf, Stream stream) {
     const int accepted = static_cast<int>(kv_tokens.size());
     const int draft_vocab = active_draft_vocab();
     const int hd = hc_dim();
@@ -1137,7 +1138,7 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     };
     const bool stable_taps = (taps_key == nullptr || taps_key == rt_.state_->dev_hc_mid);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && !split_kv && stable_taps) {
-        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, stochastic};
+        const MtpGraphKey key{mode, staged_acc, anchor_row, 1, draft_vocab, taps_key, stochastic};
         replay_or_emit(draft_graphs_, key, s, emit_body);
     } else if (!rt_.weights_->embed_on_host) {
         emit_body();
@@ -1176,7 +1177,7 @@ int32_t MtpDrafter::propose_d1(int32_t anchor_token, int token_pos, float temper
                  "qwen4::mtp::propose_d1: invalid pending state");
     const int steps = std::min(max_steps_, window_.remaining_from(abs_pos0));
     return run_d1_step(anchor_token, {}, abs_pos0, abs_pos0, steps, {dev_pending_hc_, 1, hc_dim()},
-                       nullptr, MtpGraphMode::propose_d1, nullptr, temperature, seed, out_conf,
+                       nullptr, MtpGraphMode::propose_d1, nullptr, 0, temperature, seed, out_conf,
                        stream);
 }
 
@@ -1200,8 +1201,8 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
     return run_d1_step(verified_tokens[static_cast<std::size_t>(accepted)],
                        verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
                        commit_acc > 0 ? abs_pos0 : chain_pos0, chain_pos0, steps, anchor_hc,
-                       hc_rows, MtpGraphMode::advance_d1, hc_rows, temperature, seed, out_conf,
-                       stream);
+                       hc_rows, MtpGraphMode::advance_d1, hc_rows, accepted, temperature, seed,
+                       out_conf, stream);
 }
 
 draft::Proposal MtpDrafter::continue_after_d1(int abs_pos0, bool stochastic, float initial_conf,
@@ -1223,8 +1224,8 @@ draft::Proposal MtpDrafter::continue_after_d1(int abs_pos0, bool stochastic, flo
                 produced = run_adaptive_tail(steps, draft_vocab, stochastic, initial_conf, true,
                                              stream);
             } else {
-                const MtpGraphKey key{MtpGraphMode::tail_after_d1, 0, steps, draft_vocab, nullptr,
-                                      stochastic};
+                const MtpGraphKey key{MtpGraphMode::tail_after_d1, 0, 0, steps, draft_vocab,
+                                      nullptr, stochastic};
                 replay_or_emit(draft_graphs_, key, s, [&] {
                     nn::Ctx c =
                         nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
@@ -1318,7 +1319,7 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
         const int hc_dim = hc_count * rt_.model_.hidden;
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(0, clipped, abs_pos0, abs_pos0, 0, 0.0f, 0ULL, stream);
-        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, hc_rows, false};
+        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, 0, hc_rows, false};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_kv_only(c, n, dev_step_stage_->kv_toks, {}, {hc_rows, n, hc_dim}, 0, 0,

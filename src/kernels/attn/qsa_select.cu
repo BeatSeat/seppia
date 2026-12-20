@@ -392,7 +392,8 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
             const int b = b_base + step * 8 + warp;
             if (b >= n_blocks) break;
             const int lp = b / blocks_per_page;
-            const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
+            const int raw_pp = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
+            const int phys_page = raw_pp >= 0 ? raw_pp : 0;
             const int64_t phys_b =
                 static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
             const uint32_t pk = pdl_load_gpu_relaxed_u32(
@@ -508,9 +509,10 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             : std::min<int>(max_blocks,
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
-    const bool has_fused_aux =
-        (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
-         args.scratch_bytes >= need);
+    // Multi-CTA fused_aux path (k_fused_part_min_blocks = 16384) faults under CUDA graph
+    // replay with large multi-slot KV pools (max_blocks > 16384); always use single-CTA select.
+    const bool has_fused_aux = false;
+    (void)need;
     const std::size_t aux_off = (score_bytes + 127u) & ~std::size_t{127};
     char* const fused_aux_base =
         has_fused_aux ? (static_cast<char*>(args.scratch) + aux_off) : nullptr;
