@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #ifndef SEPPIA_NVFP4_BF16TC_NS
@@ -1158,6 +1159,464 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
     pdl_trigger();
 }
 
+inline bool nvfp4_res2_mma_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        if (const char* ev = std::getenv("SEPPIA_NVFP4_RES2_MMA")) {
+            return ev[0] != '0';
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+#if SEPPIA_HAS_SM120_FAMILY
+__device__ __forceinline__ void mma_m16n8k64_nvfp4_s00(float (&d)[4], const uint32_t (&a)[4],
+                                                       uint32_t b0, uint32_t b1, uint32_t sfa,
+                                                       uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col"
+        ".f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
+        "%10, {%11,%12}, %13, {%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+          "r"(sfa), "n"(0), "n"(0), "r"(sfb), "n"(0), "n"(0));
+}
+
+struct alignas(16) Nvfp4Res2Tile {
+    uint32_t q1[8][17];
+    uint32_t q2[8][17];
+    alignas(4) uint8_t s1[8][8];
+    alignas(4) uint8_t s2[8][8];
+    float inv_scale[8];
+};
+
+__device__ __forceinline__ void load_nvfp4_res2_tile128_to_smem(
+    const uint16_t* __restrict__ src, const int32_t* __restrict__ row_idx, int m_chunk, int k_cols,
+    int k_base, Nvfp4Res2Tile& tile) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row = tid >> 4;
+    const int hl = tid & 15;
+    float f[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (row < m_chunk) {
+        const int k_off = k_base + hl * 8;
+        if (k_off < k_cols) {
+            const uint4 v =
+                pdl_load_dep_u4(src + static_cast<std::size_t>(row_idx[row]) * k_cols + k_off);
+            unpack_bf16x8(v, f);
+        }
+    }
+    float f_max = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float af = fabsf(f[i]);
+        if (isfinite(af)) {
+            f_max = fmaxf(f_max, af);
+        } else {
+            f[i] = 0.0f;
+        }
+    }
+    const float blk_amax1 = fmaxf(f_max, __shfl_xor_sync(0xFFFFFFFFu, f_max, 1));
+    float row_amax = blk_amax1;
+    row_amax = fmaxf(row_amax, __shfl_xor_sync(0xFFFFFFFFu, row_amax, 2));
+    row_amax = fmaxf(row_amax, __shfl_xor_sync(0xFFFFFFFFu, row_amax, 4));
+    row_amax = fmaxf(row_amax, __shfl_xor_sync(0xFFFFFFFFu, row_amax, 8));
+
+    const bool active = (row < m_chunk) && (row_amax > nvfp4::k_amax_floor);
+    const float row_scale = active ? (2048.0f / row_amax) : 0.0f;
+    const float inv_row_scale = active ? (row_amax * (1.0f / 2048.0f)) : 0.0f;
+    if (hl == 0) tile.inv_scale[row] = inv_row_scale;
+
+    const uint8_t s1_u8 =
+        active ? nvfp4::f32_to_ue4m3_rn(blk_amax1 * row_scale * (1.0f / nvfp4::k_e2m1_max)) : 0u;
+    const float s1_deq = fp8x::e4m3_pos_to_f32(s1_u8);
+    const float inv_q1 = (s1_u8 > 0u && s1_deq > 0.0f) ? (row_scale / s1_deq) : 0.0f;
+    const uint32_t q1 = nvfp4::f32x8_to_e2m1x8(f[0] * inv_q1, f[1] * inv_q1, f[2] * inv_q1,
+                                               f[3] * inv_q1, f[4] * inv_q1, f[5] * inv_q1,
+                                               f[6] * inv_q1, f[7] * inv_q1);
+    tile.q1[row][hl] = q1;
+    if ((hl & 1) == 0) tile.s1[row][hl >> 1] = s1_u8;
+
+    uint32_t bdeq[4];
+    nvfp4::bf16x2_from_e2m1x4(q1, bdeq);
+    float r[8];
+    float r_max = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 d2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bdeq[j]));
+        const float r0 = (f[2 * j] * row_scale - s1_deq * d2.x) * 8.0f;
+        const float r1 = (f[2 * j + 1] * row_scale - s1_deq * d2.y) * 8.0f;
+        r[2 * j] = r0;
+        r[2 * j + 1] = r1;
+        r_max = fmaxf(r_max, fmaxf(fabsf(r0), fabsf(r1)));
+    }
+    const float blk_amax2 = fmaxf(r_max, __shfl_xor_sync(0xFFFFFFFFu, r_max, 1));
+    const uint8_t s2_u8 =
+        active ? nvfp4::f32_to_ue4m3_rn(blk_amax2 * (1.0f / nvfp4::k_e2m1_max)) : 0u;
+    const float s2_deq = fp8x::e4m3_pos_to_f32(s2_u8);
+    const float inv_q2 = (s2_u8 > 0u && s2_deq > 0.0f) ? __frcp_rn(s2_deq) : 0.0f;
+    const uint32_t q2 = nvfp4::f32x8_to_e2m1x8(r[0] * inv_q2, r[1] * inv_q2, r[2] * inv_q2,
+                                               r[3] * inv_q2, r[4] * inv_q2, r[5] * inv_q2,
+                                               r[6] * inv_q2, r[7] * inv_q2);
+    tile.q2[row][hl] = q2;
+    if ((hl & 1) == 0) tile.s2[row][hl >> 1] = s2_u8;
+}
+
+template <l2::Evict E>
+__device__ __forceinline__ void load_nvfp4_w128_regs(
+    const uint8_t* w0, const uint8_t* s0, const uint8_t* w1, const uint8_t* s1, bool valid0,
+    bool valid1, int k_base, int t, uint64_t wpol, uint32_t (&a_lo)[4], uint32_t (&a_hi)[4],
+    uint32_t& sfa_lo, uint32_t& sfa_hi) {
+    const std::size_t wb = static_cast<std::size_t>(k_base >> 1);
+    const std::size_t sb = static_cast<std::size_t>(k_base >> 4);
+    const std::size_t toff = static_cast<std::size_t>(t) * 4u;
+    if (valid0) {
+        a_lo[0] = __ldg(reinterpret_cast<const uint32_t*>(w0 + wb + 0u + toff));
+        a_lo[2] = __ldg(reinterpret_cast<const uint32_t*>(w0 + wb + 16u + toff));
+        a_hi[0] = __ldg(reinterpret_cast<const uint32_t*>(w0 + wb + 32u + toff));
+        a_hi[2] = __ldg(reinterpret_cast<const uint32_t*>(w0 + wb + 48u + toff));
+    } else {
+        a_lo[0] = a_lo[2] = a_hi[0] = a_hi[2] = 0u;
+    }
+    if (valid1) {
+        a_lo[1] = __ldg(reinterpret_cast<const uint32_t*>(w1 + wb + 0u + toff));
+        a_lo[3] = __ldg(reinterpret_cast<const uint32_t*>(w1 + wb + 16u + toff));
+        a_hi[1] = __ldg(reinterpret_cast<const uint32_t*>(w1 + wb + 32u + toff));
+        a_hi[3] = __ldg(reinterpret_cast<const uint32_t*>(w1 + wb + 48u + toff));
+    } else {
+        a_lo[1] = a_lo[3] = a_hi[1] = a_hi[3] = 0u;
+    }
+    sfa_lo = 0u;
+    sfa_hi = 0u;
+    if (t == 0 && valid0) {
+        const uint2 u = l2::ld_stream_u2_256b<E>(s0 + sb, wpol);
+        sfa_lo = u.x;
+        sfa_hi = u.y;
+    } else if (t == 1 && valid1) {
+        const uint2 u = l2::ld_stream_u2_256b<E>(s1 + sb, wpol);
+        sfa_lo = u.x;
+        sfa_hi = u.y;
+    }
+}
+
+__device__ __forceinline__ void mma_nvfp4_res2_tile128(const Nvfp4Res2Tile& tile,
+                                                       const uint32_t (&a_lo)[4],
+                                                       const uint32_t (&a_hi)[4], uint32_t sfa_lo,
+                                                       uint32_t sfa_hi, int g, int t,
+                                                       float (&acc)[4]) {
+    float tacc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float tacc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t sfb1_lo = *reinterpret_cast<const uint32_t*>(&tile.s1[g][0]);
+    const uint32_t sfb2_lo = *reinterpret_cast<const uint32_t*>(&tile.s2[g][0]);
+    mma_m16n8k64_nvfp4_s00(tacc1, a_lo, tile.q1[g][t], tile.q1[g][4 + t], sfa_lo, sfb1_lo);
+    mma_m16n8k64_nvfp4_s00(tacc2, a_lo, tile.q2[g][t], tile.q2[g][4 + t], sfa_lo, sfb2_lo);
+
+    const uint32_t sfb1_hi = *reinterpret_cast<const uint32_t*>(&tile.s1[g][4]);
+    const uint32_t sfb2_hi = *reinterpret_cast<const uint32_t*>(&tile.s2[g][4]);
+    mma_m16n8k64_nvfp4_s00(tacc1, a_hi, tile.q1[g][8 + t], tile.q1[g][12 + t], sfa_hi, sfb1_hi);
+    mma_m16n8k64_nvfp4_s00(tacc2, a_hi, tile.q2[g][8 + t], tile.q2[g][12 + t], sfa_hi, sfb2_hi);
+
+    const float is0 = tile.inv_scale[2 * t];
+    const float is1 = tile.inv_scale[2 * t + 1];
+    acc[0] = fmaf(fmaf(0.125f, tacc2[0], tacc1[0]), is0, acc[0]);
+    acc[1] = fmaf(fmaf(0.125f, tacc2[1], tacc1[1]), is1, acc[1]);
+    acc[2] = fmaf(fmaf(0.125f, tacc2[2], tacc1[2]), is0, acc[2]);
+    acc[3] = fmaf(fmaf(0.125f, tacc2[3], tacc1[3]), is1, acc[3]);
+}
+
+template <bool k_split, bool k_softcap, bool k_smem_wl, l2::Evict E>
+__global__ void __launch_bounds__(128, 4)
+moe_up_nvfp4_res2_120a_persistent_kernel(const uint16_t* __restrict__ x,
+                                         const int32_t* __restrict__ idx,
+                                         const Nvfp4Worklist* __restrict__ wl,
+                                         const uint8_t* __restrict__ w,
+                                         const uint8_t* __restrict__ ws,
+                                         const float* __restrict__ wfactor, int m, int hidden,
+                                         int inter, int top_k, uint16_t* __restrict__ out,
+                                         const float2* __restrict__ delta_gu, float swiglu_limit) {
+    union SmemBuf {
+        Nvfp4Res2Tile x[2];
+        float gu[32][8];
+    };
+    __shared__ SmemBuf smem;
+    __shared__ int32_t s_tok[8];
+    __shared__ int32_t s_slot[8];
+    __shared__ std::conditional_t<k_smem_wl, Nvfp4Worklist, int32_t> smem_wl;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int grid_x = static_cast<int>(gridDim.x);
+    const int n_col_tiles = (inter + 31) >> 5;
+    const std::size_t row_cb = static_cast<std::size_t>(hidden >> 1);
+    const std::size_t row_sb = static_cast<std::size_t>(hidden >> 4);
+    const uint64_t wpol = l2::policy<E>();
+
+    pdl_wait();
+    const Nvfp4Worklist* active_wl = wl;
+    if constexpr (k_smem_wl) {
+        build_nvfp4_worklist_cta128(idx, m * top_k, top_k, &smem_wl);
+        active_wl = &smem_wl;
+    } else {
+        (void)idx;
+        (void)m;
+        (void)top_k;
+    }
+
+    const int n_chunks =
+        k_smem_wl ? active_wl->n_chunks : pdl_load_gpu_relaxed_i32(&active_wl->n_chunks);
+    const int total_work = n_chunks * n_col_tiles;
+
+#pragma unroll 1
+    for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
+        const int ch = work / n_col_tiles;
+        const int col_tile = work - ch * n_col_tiles;
+        const int e = k_smem_wl ? active_wl->chunk_exp[ch]
+                                : pdl_load_gpu_relaxed_i32(&active_wl->chunk_exp[ch]);
+        const int start = k_smem_wl ? active_wl->chunk_start[ch]
+                                    : pdl_load_gpu_relaxed_i32(&active_wl->chunk_start[ch]);
+        const int m_chunk = k_smem_wl ? active_wl->chunk_cnt[ch]
+                                      : pdl_load_gpu_relaxed_i32(&active_wl->chunk_cnt[ch]);
+
+        if (tid < m_chunk) {
+            s_tok[tid] = k_smem_wl ? active_wl->sorted_tok[start + tid]
+                                   : pdl_load_gpu_relaxed_i32(&active_wl->sorted_tok[start + tid]);
+            s_slot[tid] = k_smem_wl
+                              ? active_wl->sorted_slot[start + tid]
+                              : pdl_load_gpu_relaxed_i32(&active_wl->sorted_slot[start + tid]);
+        }
+        __syncthreads();
+
+        int local_r0 = 0;
+        int local_r1 = 0;
+        bool valid0 = false;
+        bool valid1 = false;
+        if constexpr (k_split) {
+            const int is_up = wid >> 1;
+            const int local_ch0 = col_tile * 32 + (wid & 1) * 16 + g;
+            const int local_ch1 = local_ch0 + 8;
+            valid0 = local_ch0 < inter;
+            valid1 = local_ch1 < inter;
+            local_r0 = is_up ? (inter + local_ch0) : local_ch0;
+            local_r1 = is_up ? (inter + local_ch1) : local_ch1;
+        } else {
+            local_r0 = col_tile * 64 + wid * 16 + g;
+            local_r1 = local_r0 + 8;
+            valid0 = local_r0 < 2 * inter;
+            valid1 = local_r1 < 2 * inter;
+        }
+        const std::size_t exp_base =
+            static_cast<std::size_t>(e) * (2 * static_cast<std::size_t>(inter));
+        const uint8_t* w0 = w + (exp_base + static_cast<std::size_t>(local_r0)) * row_cb;
+        const uint8_t* s0 = ws + (exp_base + static_cast<std::size_t>(local_r0)) * row_sb;
+        const uint8_t* w1 = w + (exp_base + static_cast<std::size_t>(local_r1)) * row_cb;
+        const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(local_r1)) * row_sb;
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int stage = 0;
+        if (hidden > 0) {
+            load_nvfp4_res2_tile128_to_smem(x, s_tok, m_chunk, hidden, 0, smem.x[0]);
+            __syncthreads();
+        }
+#pragma unroll 1
+        for (int k_base = 0; k_base < hidden; k_base += 128) {
+            uint32_t a_lo[4], a_hi[4];
+            uint32_t sfa_lo, sfa_hi;
+            load_nvfp4_w128_regs<E>(w0, s0, w1, s1, valid0, valid1, k_base, t, wpol, a_lo, a_hi,
+                                    sfa_lo, sfa_hi);
+            const int next_k = k_base + 128;
+            const int next_stage = stage ^ 1;
+            if (next_k < hidden) {
+                load_nvfp4_res2_tile128_to_smem(x, s_tok, m_chunk, hidden, next_k,
+                                                smem.x[next_stage]);
+            }
+            mma_nvfp4_res2_tile128(smem.x[stage], a_lo, a_hi, sfa_lo, sfa_hi, g, t, acc);
+            if (next_k < hidden) __syncthreads();
+            stage = next_stage;
+        }
+        if constexpr (k_split) __syncthreads();
+
+        const float wfac = ld_ro_weight_f32(wfactor + e);
+        const int t0 = 2 * t;
+        const int t1 = t0 + 1;
+        if constexpr (!k_split) {
+            const float a0 = acc[0] * wfac;
+            const float a1 = acc[1] * wfac;
+            const float a2 = acc[2] * wfac;
+            const float a3 = acc[3] * wfac;
+            const float u0 = __shfl_xor_sync(0xFFFFFFFFu, a0, 4);
+            const float u1 = __shfl_xor_sync(0xFFFFFFFFu, a1, 4);
+            const float u2 = __shfl_xor_sync(0xFFFFFFFFu, a2, 4);
+            const float u3 = __shfl_xor_sync(0xFFFFFFFFu, a3, 4);
+            if ((g & 1) == 0) {
+                const int ch0 = col_tile * 32 + wid * 8 + (g >> 1);
+                const int ch1 = ch0 + 4;
+                if (t0 < m_chunk) {
+                    const std::size_t sb = static_cast<std::size_t>(s_slot[t0]) * inter;
+                    if (ch0 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch0, a0, u0, delta_gu, out,
+                                                       swiglu_limit);
+                    }
+                    if (ch1 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch1, a2, u2, delta_gu, out,
+                                                       swiglu_limit);
+                    }
+                }
+                if (t1 < m_chunk) {
+                    const std::size_t sb = static_cast<std::size_t>(s_slot[t1]) * inter;
+                    if (ch0 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch0, a1, u1, delta_gu, out,
+                                                       swiglu_limit);
+                    }
+                    if (ch1 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch1, a3, u3, delta_gu, out,
+                                                       swiglu_limit);
+                    }
+                }
+            }
+        } else {
+            if (wid < 2) {
+                const int gr0 = wid * 16 + g;
+                const int gr1 = gr0 + 8;
+                smem.gu[gr0][t0] = acc[0] * wfac;
+                smem.gu[gr0][t1] = acc[1] * wfac;
+                smem.gu[gr1][t0] = acc[2] * wfac;
+                smem.gu[gr1][t1] = acc[3] * wfac;
+            }
+            __syncthreads();
+            if (wid >= 2) {
+                const int lr0 = (wid - 2) * 16 + g;
+                const int lr1 = lr0 + 8;
+                const int ch0 = col_tile * 32 + lr0;
+                const int ch1 = col_tile * 32 + lr1;
+                if (t0 < m_chunk) {
+                    const std::size_t sb = static_cast<std::size_t>(s_slot[t0]) * inter;
+                    if (ch0 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch0, smem.gu[lr0][t0], acc[0] * wfac,
+                                                       delta_gu, out, swiglu_limit);
+                    }
+                    if (ch1 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch1, smem.gu[lr1][t0], acc[2] * wfac,
+                                                       delta_gu, out, swiglu_limit);
+                    }
+                }
+                if (t1 < m_chunk) {
+                    const std::size_t sb = static_cast<std::size_t>(s_slot[t1]) * inter;
+                    if (ch0 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch0, smem.gu[lr0][t1], acc[1] * wfac,
+                                                       delta_gu, out, swiglu_limit);
+                    }
+                    if (ch1 < inter) {
+                        store_bf16tc_swiglu<k_softcap>(sb + ch1, smem.gu[lr1][t1], acc[3] * wfac,
+                                                       delta_gu, out, swiglu_limit);
+                    }
+                }
+            }
+        }
+        if (work + grid_x < total_work) __syncthreads();
+    }
+    pdl_trigger();
+}
+
+template <l2::Evict E>
+__global__ void __launch_bounds__(128, 4)
+moe_down_nvfp4_res2_120a_slots_persistent_kernel(const uint16_t* __restrict__ act,
+                                                 const Nvfp4Worklist* __restrict__ wl,
+                                                 const float* __restrict__ wts,
+                                                 const uint8_t* __restrict__ w,
+                                                 const uint8_t* __restrict__ ws,
+                                                 const float* __restrict__ wfactor, int hidden,
+                                                 int inter, float* __restrict__ slots_f32) {
+    __shared__ Nvfp4Res2Tile smem_x[2];
+    __shared__ int32_t s_slot[8];
+    __shared__ float s_tw[8];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int grid_x = static_cast<int>(gridDim.x);
+    const int n_row_tiles = (hidden + 63) >> 6;
+    const std::size_t row_cb = static_cast<std::size_t>(inter >> 1);
+    const std::size_t row_sb = static_cast<std::size_t>(inter >> 4);
+    const uint64_t wpol = l2::policy<E>();
+
+    pdl_wait();
+    const int n_chunks = pdl_load_gpu_relaxed_i32(&wl->n_chunks);
+    const int total_work = n_chunks * n_row_tiles;
+
+#pragma unroll 1
+    for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
+        const int ch = work / n_row_tiles;
+        const int row_tile = work - ch * n_row_tiles;
+        const int e = pdl_load_gpu_relaxed_i32(&wl->chunk_exp[ch]);
+        const int start = pdl_load_gpu_relaxed_i32(&wl->chunk_start[ch]);
+        const int m_chunk = pdl_load_gpu_relaxed_i32(&wl->chunk_cnt[ch]);
+
+        if (tid < m_chunk) {
+            const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + tid]);
+            s_slot[tid] = sl;
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+        }
+        __syncthreads();
+
+        const int r0 = row_tile * 64 + wid * 16 + g;
+        const int r1 = r0 + 8;
+        const bool valid0 = r0 < hidden;
+        const bool valid1 = r1 < hidden;
+        const std::size_t exp_base = static_cast<std::size_t>(e) * static_cast<std::size_t>(hidden);
+        const uint8_t* w0 = w + (exp_base + static_cast<std::size_t>(r0)) * row_cb;
+        const uint8_t* s0 = ws + (exp_base + static_cast<std::size_t>(r0)) * row_sb;
+        const uint8_t* w1 = w + (exp_base + static_cast<std::size_t>(r1)) * row_cb;
+        const uint8_t* s1 = ws + (exp_base + static_cast<std::size_t>(r1)) * row_sb;
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int stage = 0;
+        if (inter > 0) {
+            load_nvfp4_res2_tile128_to_smem(act, s_slot, m_chunk, inter, 0, smem_x[0]);
+            __syncthreads();
+        }
+#pragma unroll 1
+        for (int k_base = 0; k_base < inter; k_base += 128) {
+            uint32_t a_lo[4], a_hi[4];
+            uint32_t sfa_lo, sfa_hi;
+            load_nvfp4_w128_regs<E>(w0, s0, w1, s1, valid0, valid1, k_base, t, wpol, a_lo, a_hi,
+                                    sfa_lo, sfa_hi);
+            const int next_k = k_base + 128;
+            const int next_stage = stage ^ 1;
+            if (next_k < inter) {
+                load_nvfp4_res2_tile128_to_smem(act, s_slot, m_chunk, inter, next_k,
+                                                smem_x[next_stage]);
+            }
+            mma_nvfp4_res2_tile128(smem_x[stage], a_lo, a_hi, sfa_lo, sfa_hi, g, t, acc);
+            if (next_k < inter) __syncthreads();
+            stage = next_stage;
+        }
+
+        const float wfac = ld_ro_weight_f32(wfactor + e);
+        const int t0 = 2 * t;
+        const int t1 = t0 + 1;
+        if (t0 < m_chunk) {
+            const std::size_t base = static_cast<std::size_t>(s_slot[t0]) * hidden;
+            const float tw = s_tw[t0];
+            if (valid0) slots_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[0] * wfac));
+            if (valid1) slots_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[2] * wfac));
+        }
+        if (t1 < m_chunk) {
+            const std::size_t base = static_cast<std::size_t>(s_slot[t1]) * hidden;
+            const float tw = s_tw[t1];
+            if (valid0) slots_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[1] * wfac));
+            if (valid1) slots_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[3] * wfac));
+        }
+        if (work + grid_x < total_work) __syncthreads();
+    }
+    pdl_trigger();
+}
+#endif
+
 template <class Epilogue>
 __global__ void __launch_bounds__(128)
 nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32,
@@ -1235,6 +1694,24 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_col_tiles, sms * 8));
     const bool smem_wl = (wl == nullptr);
+#if SEPPIA_HAS_SM120_FAMILY
+    if (nvfp4_res2_mma_enabled() && (shape.hidden % 128) == 0 && (shape.inter % 16) == 0) {
+        for_bools(
+            [&](auto split_c, auto soft_c, auto smem_c, auto evict_c) {
+                constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+                constexpr bool k_sc = std::decay_t<decltype(soft_c)>::value;
+                constexpr bool k_sm = std::decay_t<decltype(smem_c)>::value;
+                constexpr l2::Evict k_ev =
+                    std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
+                CUDA_CHECK(pdl_launch(
+                    moe_up_nvfp4_res2_120a_persistent_kernel<k_sp, k_sc, k_sm, k_ev>, dim3(grid_x),
+                    dim3(128), 0, stream, policy.pdl, x, idx, wl, w, ws, wf, m, shape.hidden,
+                    shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit));
+            },
+            split, shape.softcap_act, smem_wl, policy.l2_evict_first);
+        return;
+    }
+#endif
     for_bools(
         [&](auto split_c, auto soft_c, auto smem_c, auto evict_c) {
             constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
@@ -1289,6 +1766,17 @@ inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     const int n_row_tiles = (shape.hidden + 63) >> 6;
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_row_tiles, sms * 8));
+#if SEPPIA_HAS_SM120_FAMILY
+    if (nvfp4_res2_mma_enabled() && (shape.inter % 128) == 0 && (shape.hidden % 16) == 0) {
+        dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
+            constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
+            CUDA_CHECK(pdl_launch(moe_down_nvfp4_res2_120a_slots_persistent_kernel<k_ev>,
+                                  dim3(grid_x), dim3(128), 0, stream, policy.pdl, act, wl, wts, w,
+                                  sc, wf, shape.hidden, shape.inter, slots_f32));
+        });
+        return;
+    }
+#endif
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
         CUDA_CHECK(pdl_launch(moe_down_nvfp4_bf16tc_slots_persistent_kernel<k_ev>, dim3(grid_x),

@@ -319,6 +319,8 @@ class Loop {
 
     IdleSlot0 idle_slot0_{};
     double measured_prefill_tok_s_ = 0.0;
+    double measured_restore_ram_gb_s_ = 12.0;
+    double measured_restore_disk_gb_s_ = 2.5;
     int prefill_chunks_since_decode_ = 0;
     bool burst_idle_ = true;
 

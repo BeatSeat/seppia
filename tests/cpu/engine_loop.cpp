@@ -2353,12 +2353,66 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
     }
 }
 
+void test_comm_recompute_and_vram_offload_planner() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+    // 1) Short delta over L1 VRAM hit (L1=200K, tier=200.5K): recomputing 500 tokens (~50ms)
+    // beats restoring 200.5K KV + 35 MiB GDN state over PCIe (~300ms+).
+    const plan::RestoreCostDecision skip_short_delta = plan::evaluate_parked_restore({
+        .l1_reused_tokens = 200000,
+        .tier_matched_tokens = 200500,
+        .page_tokens = 16,
+        .slot_state_bytes = 35u * k_mib,
+        .kv_page_bytes = 160u * 1024u,
+        .is_disk = false,
+        .restore_gb_s = 12.0,
+        .prefill_tok_s = 12000.0,
+    });
+    SEPPIA_TEST_CHECK(!skip_short_delta.should_restore);
+    SEPPIA_TEST_CHECK(skip_short_delta.recompute_s < skip_short_delta.comm_s);
+
+    // 2) Long parked prefix (L1=0, tier=65536): restoring (~60ms) crushes recomputing (~5.4s).
+    const plan::RestoreCostDecision restore_long = plan::evaluate_parked_restore({
+        .l1_reused_tokens = 0,
+        .tier_matched_tokens = 65536,
+        .page_tokens = 16,
+        .slot_state_bytes = 35u * k_mib,
+        .kv_page_bytes = 160u * 1024u,
+        .is_disk = false,
+        .restore_gb_s = 12.0,
+        .prefill_tok_s = 12000.0,
+    });
+    SEPPIA_TEST_CHECK(restore_long.should_restore);
+    SEPPIA_TEST_CHECK(restore_long.comm_s < restore_long.recompute_s);
+
+    // 3) VRAM offload planner: 73 GiB free after weights promotes 10.73 GiB PLE to HBM3e;
+    // tight 36 GiB free keeps PLE on host UVA without starving KV/checkpoints.
+    const plan::OffloadPlanResult big_gpu = plan::plan_offload({
+        .free_vram_bytes = 73u * k_gib,
+        .ple_bytes = 11u * k_gib,
+        .target_pool_vram_bytes = 26u * k_gib,
+        .safety_headroom_bytes = 6u * k_gib,
+    });
+    SEPPIA_TEST_CHECK(big_gpu.place_ple_in_vram);
+    SEPPIA_TEST_CHECK(big_gpu.ple_pcie_saved_ms_per_s > 0.0);
+
+    const plan::OffloadPlanResult tight_gpu = plan::plan_offload({
+        .free_vram_bytes = 36u * k_gib,
+        .ple_bytes = 11u * k_gib,
+        .target_pool_vram_bytes = 26u * k_gib,
+        .safety_headroom_bytes = 6u * k_gib,
+    });
+    SEPPIA_TEST_CHECK(!tight_gpu.place_ple_in_vram);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("engine_loop", [] {
         test_select_head_path_crossover();
         test_plan_pure_functions();
+        test_comm_recompute_and_vram_offload_planner();
         test_plan_pool_24g_and_32g_qwen4_footprints();
         test_init_runtime_pool_single_shot_no_poison();
         test_loop_concurrent_c8_and_spec_verify();

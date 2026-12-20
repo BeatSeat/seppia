@@ -27,6 +27,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -3317,42 +3318,92 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             if (want_uva && can_uva) {
                 const std::size_t ple_bytes = w->ple_table.total_bytes();
                 const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+                auto init_ple_dev_params = [&]() {
+                    const PleParams& pp = w->ple_table.params();
+                    kernels_q4::PleDeviceParams dp{};
+                    for (int i = 0; i < k_max_ple_ngram; ++i) {
+                        dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                    }
+                    for (int h = 0; h < k_max_ple_heads; ++h) {
+                        dp.head_vocab_sizes[h] =
+                            pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+                        dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+                    }
+                    dp.total_rows = w->ple_table.total_rows();
+                    dp.ngram_size = pp.ngram_size;
+                    dp.heads_per_ngram = pp.heads_per_ngram;
+                    dp.n_heads = pp.n_heads;
+                    dp.head_dim = pp.head_dim;
+                    dp.eos_token_id = pp.eos_token_id;
+                    dp.fallback_token_id =
+                        pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+                    dp.fp8_scale = w->ple_table.fp8_scale();
+                    w->ple_dev_params = dp;
+                };
+
+                // Unified Comm+VRAM Offload Decision: promote PLE to HBM3e VRAM when surplus VRAM
+                // comfortably exceeds the full KV pool + checkpoints + drafter + safety headroom.
+                bool try_vram = true;
+                bool force_vram = false;
+                if (const char* ev = std::getenv("SEPPIA_PLE_VRAM")) {
+                    if (ev[0] == '0') try_vram = false;
+                    else if (ev[0] == '1') force_vram = true;
+                }
+                if (try_vram) {
+                    std::size_t free_vram = 0;
+                    std::size_t total_vram = 0;
+                    if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+                        const std::size_t pool_reserve =
+                            force_vram ? (std::size_t{4} << 30) : (std::size_t{32} << 30);
+                        if (free_vram >= ple_bytes + pool_reserve) {
+                            std::string stage_err;
+                            if (auto stage = cuda::try_pin(ple_bytes, headroom_bytes, &stage_err);
+                                stage.has_value()) {
+                                try {
+                                    w->ple_table.copy_all_shards_to(stage->data());
+                                    cuda::DeviceBuffer vram_buf(ple_bytes);
+                                    CUDA_CHECK(cudaMemcpy(vram_buf.data(), stage->data(),
+                                                          ple_bytes, cudaMemcpyHostToDevice));
+                                    w->ple_vram_buf = std::move(vram_buf);
+                                    w->ple_uva_dev_ptr = w->ple_vram_buf.data();
+                                    w->ple_in_vram = true;
+                                    init_ple_dev_params();
+                                    uva_ok = true;
+                                    char msg[192];
+                                    std::snprintf(
+                                        msg, sizeof(msg),
+                                        "qwen4: PLE io=vram (HBM3e resident %.2f GiB, zero-PCIe GPU gather; free_after=%.2f GiB)",
+                                        static_cast<double>(ple_bytes) / k_gib_bytes,
+                                        static_cast<double>(free_vram - ple_bytes) / k_gib_bytes);
+                                    log::info(msg);
+                                } catch (const std::exception& e) {
+                                    log::info(std::string("qwen4: PLE VRAM promotion skipped (") +
+                                              e.what() + "); falling back to host UVA");
+                                }
+                            }
+                        }
+                    }
+                }
+
                 std::string pin_err;
-                if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
-                    pinned.has_value()) {
-                    if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
-                        w->ple_table.copy_all_shards_to(pinned->data());
-                        w->ple_uva_pinned = std::move(*pinned);
-                        w->ple_uva_dev_ptr = dev_ptr;
-                        w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
+                if (!uva_ok) {
+                    if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
+                        pinned.has_value()) {
+                        if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
+                            w->ple_table.copy_all_shards_to(pinned->data());
+                            w->ple_uva_pinned = std::move(*pinned);
+                            w->ple_uva_dev_ptr = dev_ptr;
+                            w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
+                            init_ple_dev_params();
+                            uva_ok = true;
 
-                        const PleParams& pp = w->ple_table.params();
-                        kernels_q4::PleDeviceParams dp{};
-                        for (int i = 0; i < k_max_ple_ngram; ++i) {
-                            dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                            char msg[160];
+                            std::snprintf(
+                                msg, sizeof(msg),
+                                "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
+                                static_cast<double>(ple_bytes) / k_gib_bytes);
+                            log::info(msg);
                         }
-                        for (int h = 0; h < k_max_ple_heads; ++h) {
-                            dp.head_vocab_sizes[h] =
-                                pp.head_vocab_sizes[static_cast<std::size_t>(h)];
-                            dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
-                        }
-                        dp.total_rows = w->ple_table.total_rows();
-                        dp.ngram_size = pp.ngram_size;
-                        dp.heads_per_ngram = pp.heads_per_ngram;
-                        dp.n_heads = pp.n_heads;
-                        dp.head_dim = pp.head_dim;
-                        dp.eos_token_id = pp.eos_token_id;
-                        dp.fallback_token_id =
-                            pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
-                        dp.fp8_scale = w->ple_table.fp8_scale();
-                        w->ple_dev_params = dp;
-                        uva_ok = true;
-
-                        char msg[160];
-                        std::snprintf(msg, sizeof(msg),
-                                      "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
-                                      static_cast<double>(ple_bytes) / k_gib_bytes);
-                        log::info(msg);
                     }
                 }
                 if (!uva_ok && !pin_err.empty()) {

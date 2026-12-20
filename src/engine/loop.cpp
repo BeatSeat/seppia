@@ -494,6 +494,22 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     const int l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
+    if (tier_hit.has_value()) {
+        const bool is_disk = (tier_hit->resident == tier::Location::disk);
+        const plan::RestoreCostDecision rdec = plan::evaluate_parked_restore(plan::RestoreCostInput{
+            .l1_reused_tokens = l1_reused,
+            .tier_matched_tokens = tier_hit->matched_tokens,
+            .page_tokens = page_tokens,
+            .slot_state_bytes = batch_spec_.slot_state_bytes,
+            .kv_page_bytes = batch_spec_.kv_page_bytes,
+            .is_disk = is_disk,
+            .restore_gb_s = is_disk ? measured_restore_disk_gb_s_ : measured_restore_ram_gb_s_,
+            .prefill_tok_s = measured_prefill_tok_s_,
+        });
+        if (!rdec.should_restore) {
+            tier_hit.reset();
+        }
+    }
     const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
     const int initial_extra_pages =
@@ -530,9 +546,22 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     tier::Location reuse_location = tier::Location::host_ram;
     if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
+        const auto rt0 = now();
         const bool ok = ops_.restore_pages(
             tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
         if (ok) {
+            const double dt_s = std::chrono::duration<double>(now() - rt0).count();
+            if (dt_s > 1e-4) {
+                const std::size_t restored_bytes =
+                    batch_spec_.slot_state_bytes +
+                    restore_pids.size() * batch_spec_.kv_page_bytes;
+                const double obs_gb_s =
+                    std::clamp(static_cast<double>(restored_bytes) / (dt_s * 1e9), 0.25, 64.0);
+                double& ema = (tier_hit->resident == tier::Location::disk)
+                                  ? measured_restore_disk_gb_s_
+                                  : measured_restore_ram_gb_s_;
+                ema = 0.75 * ema + 0.25 * obs_gb_s;
+            }
             start_pos = tier_hit->matched_tokens;
             reuse = ReuseMode::parked;
             reuse_location = tier_hit->resident;

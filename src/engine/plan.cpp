@@ -468,4 +468,50 @@ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
     return out;
 }
 
+RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept {
+    RestoreCostDecision out{};
+    const int delta_tokens = in.tier_matched_tokens - std::max(0, in.l1_reused_tokens);
+    if (delta_tokens <= 0) {
+        out.should_restore = false;
+        return out;
+    }
+    const int page_tokens = std::max(1, in.page_tokens);
+    const std::size_t pages =
+        static_cast<std::size_t>(math::ceil_div(std::max(0, in.tier_matched_tokens), page_tokens));
+    const std::size_t transfer_bytes =
+        vram::sat_add(in.slot_state_bytes, vram::mul_div_floor(pages, in.kv_page_bytes, 1));
+    const double bw_gb_s =
+        (in.restore_gb_s > 0.1) ? in.restore_gb_s : (in.is_disk ? 2.5 : 12.0);
+    const double fixed_s = in.is_disk ? 0.005 : 0.002;
+    const double prefill_tok_s = (in.prefill_tok_s > 100.0) ? in.prefill_tok_s : 10000.0;
+
+    out.comm_s = fixed_s + static_cast<double>(transfer_bytes) / (bw_gb_s * 1e9);
+    out.recompute_s = static_cast<double>(delta_tokens) / prefill_tok_s;
+    out.should_restore = out.comm_s < out.recompute_s;
+    return out;
+}
+
+OffloadPlanResult plan_offload(const OffloadPlanInput& in) noexcept {
+    OffloadPlanResult out{};
+    const std::size_t reserved =
+        vram::sat_add(in.target_pool_vram_bytes, in.safety_headroom_bytes);
+    const std::size_t surplus =
+        (in.free_vram_bytes > reserved) ? (in.free_vram_bytes - reserved) : 0;
+    out.remaining_vram_after_plan = surplus;
+    if (in.ple_bytes == 0 || surplus < in.ple_bytes) {
+        return out;
+    }
+    // Estimate PCIe UVA random-gather overhead eliminated by HBM3e PLE residency:
+    // Each decode/verify step gathers ple_heads rows over PCIe (~1.2us RTT + payload transfer).
+    const double step_bytes =
+        static_cast<double>(std::max(1, in.ple_heads)) * static_cast<double>(std::max(1, in.ple_head_bytes));
+    const double bw_gb_s = std::max(4.0, in.pcie_gb_s);
+    const double pcie_ms_per_step = 0.025 + (step_bytes / (bw_gb_s * 1e6));
+    out.ple_pcie_saved_ms_per_s =
+        pcie_ms_per_step * std::max(0.0, in.expected_decode_steps_per_sec);
+    out.place_ple_in_vram = true;
+    out.remaining_vram_after_plan = surplus - in.ple_bytes;
+    return out;
+}
+
 }  // namespace seppia::plan

@@ -171,6 +171,7 @@ std::span<const int32_t> slot_ple_prev_span(const State& st, const Weights& w, i
 constexpr int k_ple_async_min_tokens = 256;
 
 bool wants_ple_async(const State& st, const Weights& w, int tokens) noexcept {
+    if (w.ple_in_vram && w.ple_uva_dev_ptr != nullptr) return false;
     return st.has_ple && (w.ple_uva_dev_ptr == nullptr || tokens >= k_ple_async_min_tokens);
 }
 

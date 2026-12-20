@@ -474,7 +474,9 @@ struct Weights {
     std::vector<LayerWeights> layers;
 
     cuda::PinnedHost ple_uva_pinned;
+    cuda::DeviceBuffer ple_vram_buf;
     const void* ple_uva_dev_ptr = nullptr;
+    bool ple_in_vram = false;
     kernels_q4::PleDeviceParams ple_dev_params{};
     PleHostTable ple_table;
     bool has_ple_table = false;

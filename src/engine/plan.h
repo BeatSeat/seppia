@@ -89,4 +89,48 @@ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
                                       std::span<const int32_t> committed_gen,
                                       int repeat_last_n);
 
+// Unified Comm + Recompute + VRAM Offloading Cost Models.
+struct RestoreCostInput {
+    int l1_reused_tokens = 0;
+    int tier_matched_tokens = 0;
+    int page_tokens = 16;
+    std::size_t slot_state_bytes = 0;
+    std::size_t kv_page_bytes = 0;
+    bool is_disk = false;
+    double restore_gb_s = 0.0;
+    double prefill_tok_s = 0.0;
+};
+static_assert(std::is_trivially_copyable_v<RestoreCostInput>);
+
+struct RestoreCostDecision {
+    bool should_restore = false;
+    double comm_s = 0.0;
+    double recompute_s = 0.0;
+};
+static_assert(std::is_trivially_copyable_v<RestoreCostDecision>);
+
+RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept;
+
+struct OffloadPlanInput {
+    std::size_t free_vram_bytes = 0;
+    std::size_t ple_bytes = 0;
+    std::size_t target_pool_vram_bytes = 0;
+    std::size_t safety_headroom_bytes = std::size_t{6} << 30;
+    double pcie_gb_s = 24.0;
+    double prefill_tok_s = 12000.0;
+    double expected_decode_steps_per_sec = 400.0;
+    int ple_heads = 128;
+    int ple_head_bytes = 72;
+};
+static_assert(std::is_trivially_copyable_v<OffloadPlanInput>);
+
+struct OffloadPlanResult {
+    bool place_ple_in_vram = false;
+    double ple_pcie_saved_ms_per_s = 0.0;
+    std::size_t remaining_vram_after_plan = 0;
+};
+static_assert(std::is_trivially_copyable_v<OffloadPlanResult>);
+
+OffloadPlanResult plan_offload(const OffloadPlanInput& in) noexcept;
+
 }  // namespace seppia::plan
