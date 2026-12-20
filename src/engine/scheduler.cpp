@@ -406,8 +406,47 @@ void Scheduler::worker_loop() {
                 std::unique_lock lock(mu_);
                 cv_.wait(lock, [&] { return !waiting_.empty() || closed_; });
                 if (closed_) return;
-                job = waiting_.front();
-                waiting_.pop_front();
+                std::size_t pick_idx = 0;
+                if (max_slots_ > 1 && waiting_.size() > 1) {
+                    const Clock::time_point now_tp = Clock::now();
+                    double best_score = 0.0;
+                    bool found_starving = false;
+                    double max_wait_s = -1.0;
+                    for (std::size_t i = 0; i < waiting_.size(); ++i) {
+                        const auto& wj = waiting_[i];
+                        if (!wj) continue;
+                        const double wait_s = std::max(
+                            0.0, std::chrono::duration<double>(now_tp - wj->submitted_at).count());
+                        if (wait_s >= 10.0) {
+                            if (!found_starving || wait_s > max_wait_s) {
+                                found_starving = true;
+                                max_wait_s = wait_s;
+                                pick_idx = i;
+                            }
+                            continue;
+                        }
+                        if (found_starving) continue;
+                        double prefix_mult = 1.0;
+                        if (!wj->prefix_hash_hex.empty()) {
+                            for (const auto& aj : active_) {
+                                if (aj && aj->prefix_hash_hex == wj->prefix_hash_hex) {
+                                    prefix_mult = 0.5;
+                                    break;
+                                }
+                            }
+                        }
+                        const double age_mult = 1.0 / (1.0 + 0.15 * wait_s);
+                        const double score =
+                            (static_cast<double>(wj->prompt_ids.size()) + 128.0) * prefix_mult *
+                            age_mult;
+                        if (i == 0 || score < best_score) {
+                            best_score = score;
+                            pick_idx = i;
+                        }
+                    }
+                }
+                job = std::move(waiting_[pick_idx]);
+                waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick_idx));
                 active_.push_back(job);
             }
             try {

@@ -96,6 +96,8 @@ struct KvSlotSnapshot {
     uint64_t request_id = 0;
     uint64_t admit_order = 0;
     int32_t page_count = 0;
+    int32_t private_page_count = 0;
+    int32_t generated_tokens = 0;
 };
 
 struct KvPoolStats {

@@ -461,6 +461,27 @@ int32_t victim(std::span<const KvSlotSnapshot> active_slots) noexcept {
     return newest_slot;
 }
 
+int32_t victim_cost_aware(std::span<const KvSlotSnapshot> active_slots) noexcept {
+    if (active_slots.size() <= 1) return -1;
+    int32_t best_slot = -1;
+    double best_cost = 0.0;
+    uint64_t best_order = 0;
+    for (const KvSlotSnapshot& s : active_slots) {
+        if (s.private_page_count <= 0) continue;
+        // Minimize wasted generated tokens per actually-reclaimed private KV page.
+        const double work_cost = static_cast<double>(std::max(0, s.generated_tokens)) + 16.0;
+        const double cost_per_page = work_cost / static_cast<double>(s.private_page_count);
+        if (best_slot < 0 || cost_per_page < best_cost - 1e-6 ||
+            (std::abs(cost_per_page - best_cost) <= 1e-6 && s.admit_order > best_order)) {
+            best_slot = s.slot_id;
+            best_cost = cost_per_page;
+            best_order = s.admit_order;
+        }
+    }
+    if (best_slot >= 0) return best_slot;
+    return victim(active_slots);
+}
+
 std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
                                       std::span<const int32_t> committed_gen,
                                       int repeat_last_n) {
@@ -494,8 +515,12 @@ RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept
         return out;
     }
     const int page_tokens = std::max(1, in.page_tokens);
-    const std::size_t pages =
-        static_cast<std::size_t>(math::ceil_div(std::max(0, in.tier_matched_tokens), page_tokens));
+    const int total_pages = math::ceil_div(std::max(0, in.tier_matched_tokens), page_tokens);
+    const int skipped_pages =
+        (in.delta_restore_enabled && in.l1_reused_tokens > 0)
+            ? std::min(total_pages, in.l1_reused_tokens / page_tokens)
+            : 0;
+    const std::size_t pages = static_cast<std::size_t>(std::max(0, total_pages - skipped_pages));
     const std::size_t transfer_bytes =
         vram::sat_add(in.slot_state_bytes, vram::mul_div_floor(pages, in.kv_page_bytes, 1));
     const double bw_gb_s =

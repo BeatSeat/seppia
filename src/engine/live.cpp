@@ -513,23 +513,40 @@ class LiveEngine final : public Engine {
             out_store_id = *id;
             return true;
         };
-        host_ops.restore_pages = [this, ensure_park_bounce, ensure_park_pinned_stage](
-                                     uint64_t store_id, std::span<const int32_t> page_ids,
-                                     std::optional<models::SlotRef> state_slot) -> bool {
+        auto restore_pages_impl = [this, ensure_park_bounce, ensure_park_pinned_stage](
+                                      uint64_t store_id, std::span<const int32_t> page_ids,
+                                      int skip_prefix_pages,
+                                      std::optional<models::SlotRef> state_slot) -> bool {
             if (!store_ || !runtime_) return false;
             const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
             if (need_bytes == 0) return false;
+            std::size_t skip_bytes = 0;
+            if (skip_prefix_pages > 0 &&
+                static_cast<std::size_t>(skip_prefix_pages) <= page_ids.size()) {
+                const std::size_t prefix_bytes = runtime_->pack_pages(
+                    page_ids.subspan(0, static_cast<std::size_t>(skip_prefix_pages)), std::nullopt,
+                    nullptr, 0);
+                if (prefix_bytes > 0 && prefix_bytes <= need_bytes) {
+                    skip_bytes = prefix_bytes;
+                }
+            }
             park_handoff_ev_.record(runtime_->stream());
             park_handoff_ev_.wait(aux_park_stream_.get());
             const bool restored = store_->restore_chunked(
                 store_id, need_bytes,
                 [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
                     bool host_is_pinned, Stream stream) {
-                    const std::size_t chunk_cap_bytes = ensure_park_bounce(chunk_bytes);
+                    if (offset_bytes + chunk_bytes <= skip_bytes) {
+                        return true;
+                    }
+                    std::size_t copied =
+                        (offset_bytes < skip_bytes) ? (skip_bytes - offset_bytes) : 0u;
+                    const std::size_t rem_bytes = chunk_bytes - copied;
+                    const std::size_t chunk_cap_bytes = ensure_park_bounce(rem_bytes);
                     if (chunk_cap_bytes == 0) return false;
                     std::byte* const stage_ptr =
                         host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
-                    for (std::size_t copied = 0; copied < chunk_bytes;) {
+                    for (; copied < chunk_bytes;) {
                         const std::size_t take_bytes =
                             std::min(chunk_cap_bytes, chunk_bytes - copied);
                         if (host_is_pinned) {
@@ -556,6 +573,12 @@ class LiveEngine final : public Engine {
             park_handoff_ev_.wait(runtime_->stream());
             return true;
         };
+        host_ops.restore_pages = [restore_pages_impl](uint64_t store_id,
+                                                      std::span<const int32_t> page_ids,
+                                                      std::optional<models::SlotRef> state_slot) {
+            return restore_pages_impl(store_id, page_ids, 0, state_slot);
+        };
+        host_ops.restore_pages_delta = restore_pages_impl;
 
         loop_ = std::make_unique<engine::Loop>(*runtime_, drafter_.get(), store_.get(), loop_cfg,
                                                std::move(host_ops));

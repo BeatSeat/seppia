@@ -45,6 +45,9 @@ struct LoopHostOps {
     std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot)>
         restore_pages;
+    std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
+                       int skip_prefix_pages, std::optional<models::SlotRef> state_slot)>
+        restore_pages_delta;
 };
 
 struct LoopConfig {

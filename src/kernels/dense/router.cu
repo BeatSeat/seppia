@@ -261,7 +261,7 @@ router_softmax_top8_256_kernel(const float* __restrict__ ws_logits, int32_t* __r
     pdl_launch_dependents();
 }
 
-template <int MBlocks, int RowsPerCta, bool FusedTopk, l2::Evict Evict>
+template <int MBlocks, int RowsPerCta, bool FusedTopk, l2::Evict Evict, bool LoadUpper8 = !FusedTopk>
 __global__ void __launch_bounds__(256, 2)
 router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                     const __nv_bfloat16* __restrict__ w,
@@ -272,12 +272,11 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                     int active_m, uint32_t zero_opaque) {
     static_assert(MBlocks == 1 || MBlocks == 2);
     static_assert(RowsPerCta == 2 || RowsPerCta == 4);
-    static_assert(!FusedTopk || MBlocks == 1);
     constexpr int k_hidden_u4 = 256;
     constexpr int k_grid = 256 / RowsPerCta;
     constexpr int k_warps = 8;
     constexpr int k_steps = k_hidden_u4 / (k_warps * 4);
-    constexpr int k_sm_stride = FusedTopk ? 9 : 33;
+    constexpr int k_sm_stride = (!LoadUpper8 && MBlocks == 1) ? 9 : (MBlocks == 1 ? 17 : 33);
     // Odd stride eliminates SMEM bank conflicts across warp reduction reads.
     __shared__ float sm[k_warps][RowsPerCta + 1][k_sm_stride];
     __shared__ uint32_t s_last;
@@ -329,7 +328,7 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                                   col_u4)
                                  : make_uint4(0u, 0u, 0u, 0u);
             uint4 xb = make_uint4(0u, 0u, 0u, 0u);
-            if constexpr (!FusedTopk) {
+            if constexpr (LoadUpper8) {
                 const int mb_row = ma + 8;
                 if (mb_row < active_m) {
                     xb = pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(mb_row) * k_hidden_u4 +
@@ -350,7 +349,7 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
         for (int mb = 0; mb < MBlocks; ++mb) {
             sm[warp][2 * t][mb * 16 + g] = acc[mb][0];
             sm[warp][2 * t + 1][mb * 16 + g] = acc[mb][1];
-            if constexpr (!FusedTopk) {
+            if constexpr (LoadUpper8) {
                 sm[warp][2 * t][mb * 16 + g + 8] = acc[mb][2];
                 sm[warp][2 * t + 1][mb * 16 + g + 8] = acc[mb][3];
             }
@@ -359,7 +358,7 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
         for (int mb = 0; mb < MBlocks; ++mb) {
             sm[warp][RowsPerCta][mb * 16 + g] = acc[mb][0];
-            if constexpr (!FusedTopk) {
+            if constexpr (LoadUpper8) {
                 sm[warp][RowsPerCta][mb * 16 + g + 8] = acc[mb][2];
             }
         }
@@ -410,10 +409,10 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
     }
 
     pdl_launch_dependents();
-    if (warp < active_m) {
-        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
-                                 idx + static_cast<std::size_t>(warp) * 8,
-                                 wts + static_cast<std::size_t>(warp) * 8);
+    for (int tok = warp; tok < active_m; tok += k_warps) {
+        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
+                                 idx + static_cast<std::size_t>(tok) * 8,
+                                 wts + static_cast<std::size_t>(tok) * 8);
     }
 }
 
@@ -506,25 +505,37 @@ void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16*
     if constexpr (MBlocks == 1) {
         if (active_m <= k_max_decode_m) {
             if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
-                launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict>, dim3(128u),
-                             256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits,
-                             cnt_rt + 1, idx, wts, active_m, 0u);
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict, false>,
+                             dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                             ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
             } else {
-                launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict>, dim3(64u), 256,
-                             0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt,
-                             idx, wts, active_m, 0u);
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict, false>,
+                             dim3(64u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                             ws_logits, cnt_rt, idx, wts, active_m, 0u);
             }
             return;
         }
     }
+    if (cnt_rt != nullptr && cnt_bytes >= sizeof(uint32_t)) {
+        if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
+            launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, true, Evict, true>,
+                         dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                         ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
+        } else {
+            launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, true, Evict, true>,
+                         dim3(64u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                         ws_logits, cnt_rt, idx, wts, active_m, 0u);
+        }
+        return;
+    }
     if (sms > 128) {
-        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, false, Evict>, dim3(128u), 256,
-                     0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr, nullptr,
-                     nullptr, active_m, 0u);
+        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, false, Evict, true>, dim3(128u),
+                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr,
+                     nullptr, nullptr, active_m, 0u);
     } else {
-        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, false, Evict>, dim3(64u), 256,
-                     0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr, nullptr,
-                     nullptr, active_m, 0u);
+        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, false, Evict, true>, dim3(64u),
+                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr,
+                     nullptr, nullptr, active_m, 0u);
     }
     launch_dense(router_softmax_top8_256_kernel, dim3(static_cast<unsigned>(active_m)), 32, 0, 1,
                  false, use_pdl, stream, ws_logits, idx, wts, 0u);

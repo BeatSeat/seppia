@@ -979,8 +979,15 @@ std::vector<KvSlotSnapshot> KvPool::active_slot_snapshots() const {
     for (int32_t i = 0; i < cfg_.max_slots; ++i) {
         const ActiveSlot& s = slots_[static_cast<std::size_t>(i)];
         if (s.is_active) {
-            out.push_back(
-                KvSlotSnapshot{i, s.request_id, s.admit_order, static_cast<int32_t>(s.pages.size())});
+            int32_t priv = 0;
+            for (int32_t pid : s.pages) {
+                if (pid >= 0 && pid < static_cast<int32_t>(pages_.size()) &&
+                    pages_[static_cast<std::size_t>(pid)].refcount == 1) {
+                    ++priv;
+                }
+            }
+            out.push_back(KvSlotSnapshot{i, s.request_id, s.admit_order,
+                                         static_cast<int32_t>(s.pages.size()), priv, 0});
         }
     }
     return out;

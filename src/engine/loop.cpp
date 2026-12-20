@@ -513,6 +513,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             if (!a->is_prefilling) ++active_dec_cnt;
         }
         const bool is_disk = (tier_hit->resident == tier::Location::disk);
+        const bool can_delta_restore = (ops_.restore_pages_delta != nullptr && l1_reused > 0 &&
+                                        !match.page_ids.empty() &&
+                                        tier_hit->matched_tokens > l1_reused);
         const plan::RestoreCostDecision rdec = plan::evaluate_parked_restore(plan::RestoreCostInput{
             .l1_reused_tokens = l1_reused,
             .tier_matched_tokens = tier_hit->matched_tokens,
@@ -523,15 +526,22 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             .restore_gb_s = is_disk ? measured_restore_disk_gb_s_ : measured_restore_ram_gb_s_,
             .prefill_tok_s = measured_prefill_tok_s_,
             .active_decode_slots = active_dec_cnt,
+            .delta_restore_enabled = can_delta_restore,
         });
         if (!rdec.should_restore) {
             tier_hit.reset();
         }
     }
+    const bool use_delta_restore =
+        (tier_hit && ops_.restore_pages_delta != nullptr && l1_reused > 0 &&
+         !match.page_ids.empty() && tier_hit->matched_tokens > l1_reused &&
+         (l1_reused % page_tokens) == 0 &&
+         static_cast<int>(match.page_ids.size()) == (l1_reused / page_tokens));
+    const int l1_keep_pages = use_delta_restore ? static_cast<int>(match.page_ids.size()) : 0;
     const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
     const int initial_extra_pages =
-        tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
+        tier_hit ? std::max(0, math::ceil_div(target_reused, page_tokens) - l1_keep_pages) : 1;
 
     KvPoolStats ks = kv_pool_.stats();
     if (!plan::can_admit(ks, page_tokens, unmatched)) {
@@ -554,7 +564,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         max_slots, std::span<const bool>(occupied.data(), static_cast<std::size_t>(max_slots)));
     if (pref_slot < 0) return false;
 
-    KvMatchResult admit_match = tier_hit ? KvMatchResult{} : match;
+    KvMatchResult admit_match = (tier_hit && !use_delta_restore) ? KvMatchResult{} : match;
     const int32_t slot_id =
         kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
     if (slot_id < 0) return false;
@@ -565,14 +575,21 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
         const auto rt0 = now();
-        const bool ok = ops_.restore_pages(
-            tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+        const bool ok =
+            use_delta_restore
+                ? ops_.restore_pages_delta(tier_hit->id, restore_pids, l1_keep_pages,
+                                           models::SlotRef{slot_id, models::SlotKind::active})
+                : ops_.restore_pages(tier_hit->id, restore_pids,
+                                     models::SlotRef{slot_id, models::SlotKind::active});
         if (ok) {
             const double dt_s = std::chrono::duration<double>(now() - rt0).count();
             if (dt_s > 1e-4) {
+                const std::size_t copied_pages =
+                    restore_pids.size() > static_cast<std::size_t>(l1_keep_pages)
+                        ? (restore_pids.size() - static_cast<std::size_t>(l1_keep_pages))
+                        : 0u;
                 const std::size_t restored_bytes =
-                    batch_spec_.slot_state_bytes +
-                    restore_pids.size() * batch_spec_.kv_page_bytes;
+                    batch_spec_.slot_state_bytes + copied_pages * batch_spec_.kv_page_bytes;
                 const double obs_gb_s =
                     std::clamp(static_cast<double>(restored_bytes) / (dt_s * 1e9), 0.25, 64.0);
                 double& ema = (tier_hit->resident == tier::Location::disk)
@@ -585,12 +602,20 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             reuse_location = tier_hit->resident;
         } else {
             kv_pool_.detach_tier_entry(tier_hit->id);
-            kv_pool_.trim_tail_pages(slot_id, 0);
-            std::vector<int32_t> fresh;
-            (void)kv_pool_.reserve_slot_pages(slot_id, 1, fresh);
-            start_pos = 0;
-            reuse = ReuseMode::none;
-            runtime_.reset_slot(slot_id);
+            if (use_delta_restore && match.checkpoint_slot >= 0) {
+                kv_pool_.trim_tail_pages(slot_id, l1_keep_pages);
+                runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                                   models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+                start_pos = l1_reused;
+                reuse = ReuseMode::checkpoint;
+            } else {
+                kv_pool_.trim_tail_pages(slot_id, 0);
+                std::vector<int32_t> fresh;
+                (void)kv_pool_.reserve_slot_pages(slot_id, 1, fresh);
+                start_pos = 0;
+                reuse = ReuseMode::none;
+                runtime_.reset_slot(slot_id);
+            }
         }
     } else if (match.checkpoint_slot >= 0) {
         runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
@@ -1110,7 +1135,16 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
 
 void Loop::preempt_one_victim() {
     discard_pending_batch_draft();
-    const int32_t vid = plan::victim(kv_pool_.active_slot_snapshots());
+    std::vector<KvSlotSnapshot> snaps = kv_pool_.active_slot_snapshots();
+    for (KvSlotSnapshot& s : snaps) {
+        for (const auto& ar : active_) {
+            if (ar && ar->slot_id == s.slot_id) {
+                s.generated_tokens = static_cast<int32_t>(ar->req->committed_gen.size());
+                break;
+            }
+        }
+    }
+    const int32_t vid = plan::victim_cost_aware(snaps);
     if (vid < 0) return;
     std::size_t vidx = active_.size();
     for (std::size_t i = 0; i < active_.size(); ++i) {

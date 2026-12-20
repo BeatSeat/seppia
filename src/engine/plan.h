@@ -85,6 +85,7 @@ bool should_yield(int active_remaining_tokens, int waiting_min_tokens, int yield
                   int max_yields = 2) noexcept;
 
 int32_t victim(std::span<const KvSlotSnapshot> active_slots) noexcept;
+int32_t victim_cost_aware(std::span<const KvSlotSnapshot> active_slots) noexcept;
 
 std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
                                       std::span<const int32_t> committed_gen,
@@ -102,6 +103,7 @@ struct RestoreCostInput {
     double prefill_tok_s = 0.0;
     int active_decode_slots = 0;
     double itl_externality_beta = 0.75;
+    bool delta_restore_enabled = false;
 };
 static_assert(std::is_trivially_copyable_v<RestoreCostInput>);
 

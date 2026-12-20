@@ -758,7 +758,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return false;
     } else {
-        if (m < 32) return false;
+        if (m < 16) return false;
     }
     const int limit_bytes =
         facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;
