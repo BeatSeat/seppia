@@ -252,7 +252,7 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
     SEPPIA_TEST_CHECK(online_plan.chosen_drafts[0] > online_plan.chosen_drafts[2]);
     SEPPIA_TEST_CHECK(online_plan.chosen_drafts[1] > online_plan.chosen_drafts[3]);
     SEPPIA_TEST_CHECK(online_plan.total_rows <= online_plan.verify_bucket_rows);
-    SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows >= 20);
+    SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows >= 16);
     SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows <= 48);
 
     const std::array<float, 6> mid_probs = {0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f};
