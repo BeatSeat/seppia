@@ -1347,6 +1347,29 @@ gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float sc
             n_unique = raw_u < static_cast<uint32_t>(S::k_ulist_max)
                            ? static_cast<int>(raw_u)
                            : S::k_ulist_max;
+            if (n_unique > 1) {
+                int pad = 1;
+                while (pad < n_unique) pad <<= 1;
+                for (int i = n_unique + tid; i < pad; i += k_dm_nt) u_list[i] = 0xFFFFFFFFu;
+                __syncthreads();
+                for (int k = 2; k <= pad; k <<= 1) {
+                    for (int j = k >> 1; j > 0; j >>= 1) {
+                        for (int i = tid; i < pad; i += k_dm_nt) {
+                            const int ixj = i ^ j;
+                            if (ixj > i) {
+                                const uint32_t a = u_list[i];
+                                const uint32_t b = u_list[ixj];
+                                const bool asc = ((i & k) == 0);
+                                if ((asc && a > b) || (!asc && a < b)) {
+                                    u_list[i] = b;
+                                    u_list[ixj] = a;
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
         }
 
         const int group_max_ctx = pos0 + r_base + n_q;
