@@ -250,9 +250,10 @@ float* gdn_rec_slot_ptr(const State& st, std::size_t gi, int slot_id) noexcept {
 
 constexpr int k_min_qsa_sel_slice = 16;
 
-std::size_t qsa_select_ws_bytes(int tokens, int blocks) noexcept {
-    constexpr std::size_t k_max_sel_scratch_bytes = std::size_t{32} << 20;
+std::size_t qsa_select_ws_bytes(int tokens, int blocks, bool can_slice = true) noexcept {
+    constexpr std::size_t k_max_sel_scratch_bytes = std::size_t{128} << 20;
     const std::size_t full_b = kernels::attn::qsa_index_select_scratch_bytes(tokens, blocks);
+    if (!can_slice) return full_b;
     const std::size_t min_b =
         kernels::attn::qsa_index_select_scratch_bytes(std::min(tokens, k_min_qsa_sel_slice), blocks);
     return std::max(min_b, std::min(full_b, k_max_sel_scratch_bytes));
@@ -698,7 +699,7 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
     if (c.is_measuring()) {
         if (d.top_blocks > 0) {
             auto sel_sc = c.scope();
-            (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks));
+            (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks, pos_dev == nullptr));
         }
         return;
     }
@@ -740,7 +741,8 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                 pos_dev ? st.max_qsa_blocks
                         : std::min(st.max_qsa_blocks, (sl.start_pos + sl.tokens) / d.idx_ratio);
             if (blocks_for_alloc > 0) {
-                auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc));
+                auto sel_ws =
+                    c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, pos_dev == nullptr));
                 const std::size_t bytes_per_tok =
                     kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
                 int sel_slice = sl.tokens;
