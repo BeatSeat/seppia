@@ -840,8 +840,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const std::size_t full_snapshot_bytes =
             vram::sat_add(kv_reserved_bytes, fp.bytes_per_checkpoint);
         const std::size_t two_snap = vram::sat_add(full_snapshot_bytes, full_snapshot_bytes);
-        const std::size_t quarter_cap = std::min(host.mem.total_bytes / 4, 32 * k_gib);
-        const std::size_t capped = std::min(avail_for_kv_host, std::max(two_snap, quarter_cap));
+        const std::size_t host_cap = std::min(host.mem.total_bytes / 2, 128 * k_gib);
+        const std::size_t capped = std::min(avail_for_kv_host, std::max(two_snap, host_cap));
         plan.host_kv_budget_bytes = align_down_size(capped, host.page_bytes);
     } else if (req.kv_host_mode == tier::HostMode::disabled) {
         plan.host_kv_budget_bytes = 0;

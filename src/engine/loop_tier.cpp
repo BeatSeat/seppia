@@ -13,7 +13,7 @@
 namespace seppia::engine {
 namespace {
 
-constexpr std::size_t k_max_bg_park_bytes = std::size_t{256} << 20;
+constexpr std::size_t k_max_bg_park_bytes = std::size_t{2048} << 20;
 constexpr std::size_t k_force_park_max_branches = 8;
 
 uint64_t park_entry_key_hash(const tier::Entry& entry) noexcept {

@@ -1017,13 +1017,11 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
 
     if (fast_db) {
         const int64_t head_base = s_state_base + warp_state_off;
-        Vec cur0{};
-        Vec cur1{};
-        if constexpr (!k_deferred_fold) {
-            cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
-            cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base +
-                                                              k_head_dim);
-        }
+        // Always prefetch tile-0 recurrent state from HBM before conv1d/s_prev prep
+        // (even when k_deferred_fold==true, s_state_base is already ready!) to hide ~350 cycles.
+        Vec cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
+        Vec cur1 =
+            V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base + k_head_dim);
         if constexpr (k_deferred_fold) {
             const int pa = s_prev_acc;
             if (pa > 0 && wid < pa) {
@@ -1100,12 +1098,6 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             s_beta[c] = sigmoid_f32(__bfloat162float(b_raw));
         }
         __syncthreads();
-
-        if constexpr (k_deferred_fold) {
-            cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
-            cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base +
-                                                              k_head_dim);
-        }
 
         if (wid < s_n_tok) {
             Vec qv_p = reinterpret_cast<const Vec*>(s_q[wid])[lane];

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -732,6 +733,7 @@ KvSealResult KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_to
 
         RadixNode& child = nodes_[static_cast<std::size_t>(child_id)];
         child.last_used_tick = tick;
+        child.hit_ema = std::min(64.0f, 1.0f + 0.5f * child.hit_ema);
         const int32_t child_pages = static_cast<int32_t>(child.pages.size());
         const int32_t edge_matched = match_edge_pages_locked(
             child, tok_off, std::min(child_pages, full_pages - page_idx), all_tokens, images);
@@ -877,20 +879,33 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         free_checkpoint_slots_.pop_back();
     } else {
         int32_t victim_ckpt = -1;
-        bool victim_intermediate = false;
-        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        double victim_score = std::numeric_limits<double>::infinity();
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
             if (owner_id <= 0) continue;
             const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
-            const bool better = (victim_ckpt < 0) ||
-                                (owner.is_intermediate_checkpoint && !victim_intermediate) ||
-                                (owner.is_intermediate_checkpoint == victim_intermediate &&
-                                 owner.last_used_tick < victim_tick);
-            if (better) {
+            int32_t delta_pages = static_cast<int32_t>(owner.pages.size());
+            int32_t anc = owner.parent;
+            while (anc > 0) {
+                const RadixNode& an = nodes_[static_cast<std::size_t>(anc)];
+                if (an.checkpoint_slot >= 0) break;
+                delta_pages += static_cast<int32_t>(an.pages.size());
+                anc = an.parent;
+            }
+            const double age =
+                static_cast<double>(lru_clock_ > owner.last_used_tick
+                                        ? (lru_clock_ - owner.last_used_tick)
+                                        : 0);
+            const double w_inter = owner.is_intermediate_checkpoint ? 0.35 : 1.0;
+            const double w_parked = (owner.tier_store_id != 0) ? 0.15 : 1.0;
+            const double score =
+                (static_cast<double>(owner.hit_ema) *
+                 std::log2(2.0 + static_cast<double>(std::max(1, delta_pages))) *
+                 w_inter * w_parked) /
+                (1.0 + age / 16.0);
+            if (victim_ckpt < 0 || score < victim_score) {
                 victim_ckpt = c;
-                victim_intermediate = owner.is_intermediate_checkpoint;
-                victim_tick = owner.last_used_tick;
+                victim_score = score;
             }
         }
         if (victim_ckpt < 0) return {};

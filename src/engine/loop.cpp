@@ -391,71 +391,84 @@ void Loop::handle_control_cmds() {
 
 void Loop::try_admit_waiting() {
     for (;;) {
-        std::shared_ptr<Request> cand;
-        std::size_t picked_idx = 0;
+        struct ScoredCand {
+            std::shared_ptr<Request> req;
+            double score = 0.0;
+            bool cancelled = false;
+        };
+        std::vector<ScoredCand> cands;
         {
             std::lock_guard lock(mu_);
             if (waiting_.empty() || stopping_) return;
-            // SGLang-style LPM (Longest Prefix Match) + aging anti-starvation admission:
-            // prioritize waiting requests with strong VRAM/radix prefix reuse while aging
-            // older requests linearly (+8K equiv tokens per second waited) so cold requests
-            // never starve.
-            if (waiting_.size() == 1 || kv_pool_.config().isolation == tier::CacheIsolation::off) {
-                cand = waiting_.front();
-                picked_idx = 0;
-            } else {
-                const auto t_now = now();
-                double best_score = -1.0;
-                const std::size_t scan_lim = std::min<std::size_t>(waiting_.size(), 16);
-                for (std::size_t i = 0; i < scan_lim; ++i) {
-                    const auto& w = waiting_[i];
-                    if (w->cancel.is_requested()) {
-                        picked_idx = i;
-                        cand = w;
-                        break;
-                    }
-                    const int hit = kv_pool_.peek_prefix_tokens(w->prompt_ids, w->image_digests,
-                                                                w->tenant_ns);
-                    const double wait_s =
-                        std::chrono::duration<double>(t_now - w->submitted_at).count();
-                    const double score =
-                        static_cast<double>(hit) / 1024.0 + std::max(0.0, wait_s) * 8.0 +
-                        (w->is_resumed ? 1000.0 : 0.0);
-                    if (score > best_score) {
-                        best_score = score;
-                        picked_idx = i;
-                        cand = w;
+            const std::size_t scan_lim = std::min<std::size_t>(waiting_.size(), 16);
+            cands.reserve(scan_lim);
+            const auto t_now = now();
+            const bool use_lpm = (kv_pool_.config().isolation != tier::CacheIsolation::off);
+            for (std::size_t i = 0; i < scan_lim; ++i) {
+                const auto& w = waiting_[i];
+                if (w->cancel.is_requested()) {
+                    cands.push_back(ScoredCand{w, 1e9, true});
+                    continue;
+                }
+                const int hit = use_lpm
+                                    ? kv_pool_.peek_prefix_tokens(w->prompt_ids, w->image_digests,
+                                                                  w->tenant_ns)
+                                    : 0;
+                const int unmatched = std::max(0, static_cast<int>(w->prompt_ids.size()) - hit);
+                const double wait_s =
+                    std::chrono::duration<double>(t_now - w->submitted_at).count();
+                // LPM reuse + remaining-prefill SJF + linear anti-starvation aging + resumed boost
+                const double sjf_bonus =
+                    160.0 / (1.0 + static_cast<double>(unmatched) / 8192.0);
+                const double score =
+                    static_cast<double>(hit) / 1024.0 + sjf_bonus +
+                    std::max(0.0, wait_s) * 8.0 + (w->is_resumed ? 1000.0 : 0.0);
+                cands.push_back(ScoredCand{w, score, false});
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const ScoredCand& a, const ScoredCand& b) {
+                             if (a.cancelled != b.cancelled) return a.cancelled;
+                             return a.score > b.score;
+                         });
+
+        bool admitted_any = false;
+        for (const ScoredCand& sc : cands) {
+            if (sc.cancelled) {
+                {
+                    std::lock_guard lock(mu_);
+                    auto it = std::find(waiting_.begin(), waiting_.end(), sc.req);
+                    if (it != waiting_.end()) {
+                        waiting_.erase(it);
+                        waiting_count_.store(static_cast<int>(waiting_.size()),
+                                             std::memory_order_release);
                     }
                 }
-            }
-        }
-        if (cand->cancel.is_requested()) {
-            {
-                std::lock_guard lock(mu_);
-                auto it = std::find(waiting_.begin(), waiting_.end(), cand);
-                if (it != waiting_.end()) {
-                    waiting_.erase(it);
-                    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                {
+                    std::lock_guard dlk(sc.req->done_mu);
+                    sc.req->stats.finish = FinishReason::cancelled;
+                    sc.req->done = true;
                 }
+                sc.req->done_cv.notify_all();
+                admitted_any = true;
+                break;
             }
-            {
-                std::lock_guard dlk(cand->done_mu);
-                cand->stats.finish = FinishReason::cancelled;
-                cand->done = true;
+            if (admit_one(sc.req)) {
+                {
+                    std::lock_guard lock(mu_);
+                    auto it = std::find(waiting_.begin(), waiting_.end(), sc.req);
+                    if (it != waiting_.end()) {
+                        waiting_.erase(it);
+                        waiting_count_.store(static_cast<int>(waiting_.size()),
+                                             std::memory_order_release);
+                    }
+                }
+                admitted_any = true;
+                break;
             }
-            cand->done_cv.notify_all();
-            continue;
+            if (kv_pool_.stats().active_slots >= kv_pool_.config().max_slots) return;
         }
-        if (!admit_one(cand)) return;
-        {
-            std::lock_guard lock(mu_);
-            auto it = std::find(waiting_.begin(), waiting_.end(), cand);
-            if (it != waiting_.end()) {
-                waiting_.erase(it);
-                waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
-            }
-        }
-        (void)picked_idx;
+        if (!admitted_any) return;
     }
 }
 
@@ -495,6 +508,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
     if (tier_hit.has_value()) {
+        int active_dec_cnt = 0;
+        for (const auto& a : active_) {
+            if (!a->is_prefilling) ++active_dec_cnt;
+        }
         const bool is_disk = (tier_hit->resident == tier::Location::disk);
         const plan::RestoreCostDecision rdec = plan::evaluate_parked_restore(plan::RestoreCostInput{
             .l1_reused_tokens = l1_reused,
@@ -505,6 +522,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             .is_disk = is_disk,
             .restore_gb_s = is_disk ? measured_restore_disk_gb_s_ : measured_restore_ram_gb_s_,
             .prefill_tok_s = measured_prefill_tok_s_,
+            .active_decode_slots = active_dec_cnt,
         });
         if (!rdec.should_restore) {
             tier_hit.reset();
@@ -892,6 +910,7 @@ void Loop::step_prefill(ActiveReq& ar) {
         .active_decode_slots = decode_slots,
         .itl_target_ms = cfg_.itl_target_ms,
         .measured_prefill_tok_s = measured_prefill_tok_s_,
+        .measured_decode_ms = measured_decode_ms_,
         .vision_tile_px = runtime_.vision_tile_px(),
         .images = ar.req->images,
     });
@@ -1002,6 +1021,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
+            .measured_decode_ms = measured_decode_ms_,
             .vision_tile_px = runtime_.vision_tile_px(),
         }),
         batch_spec_.packed_prefill_cap_tokens);
@@ -1219,6 +1239,7 @@ void Loop::worker_tick() {
     const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
     if (prefill_idx < active_.size() &&
         (decode_count == 0 || drain_prefill_burst || prefill_chunks_since_decode_ == 0)) {
+        has_batch_prev_step_end_ = false;
         if (prefill_count >= 2 && batch_spec_.supports_packed_prefill()) {
             step_prefill_batch(prefill_idx, decode_count);
         } else {

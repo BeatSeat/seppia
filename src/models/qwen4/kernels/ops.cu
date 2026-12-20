@@ -678,7 +678,7 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                             int32_t* q8_qs, float* q8_ds, const float* cvec_dir = nullptr,
                             const int32_t* slot_idx = nullptr, int top_k = 0, int experts = 0) {
     const unsigned grid = static_cast<unsigned>(tokens * hc_count);
-    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
+    const bool use_pdl = (tokens <= 64) && pdl_device_enabled();
     const bool aligned =
         is_aligned_16(hc_state) &&
         (!(BlockIsF32 || FromSlots) || is_aligned_16(block_f32)) &&

@@ -1502,9 +1502,34 @@ void Loop::step_batched_decode() {
     }
     std::vector<KvStepAllocation> allocs;
     if (!ensure_pages_for_step(reserve_reqs, allocs)) {
-        if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
-        else preempt_one_victim();
-        return;
+        // Before preempting an active slot, shrink speculative drafts to 0 and retry pure decode.
+        bool retried_pure = false;
+        if (window_plan.use_spec) {
+            window_plan.use_spec = false;
+            window_plan.verify_bucket_rows = 0;
+            verify_bucket_rows = 0;
+            chosen_draft_counts.fill(0);
+            draft_tokens_flat.clear();
+            dev_drafts = {};
+            reserve_reqs.clear();
+            for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
+                const auto didx = static_cast<std::size_t>(decode_index);
+                const ActiveReq& active_req = *active_[decode_indices[didx]];
+                const int current_pages =
+                    static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
+                const int start_pos_tokens = std::max(0, active_req.seq_tokens - 1);
+                const int needed_pages = math::ceil_div(start_pos_tokens + 1, page_tokens);
+                reserve_reqs.push_back(KvStepReserveRequest{
+                    active_req.slot_id, std::max(0, needed_pages - current_pages)});
+            }
+            allocs.clear();
+            retried_pure = ensure_pages_for_step(reserve_reqs, allocs);
+        }
+        if (!retried_pure) {
+            if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
+            else preempt_one_victim();
+            return;
+        }
     }
 
     std::array<int, models::k_max_active_slots> new_pages_per_slot{};
@@ -1609,6 +1634,9 @@ void Loop::step_batched_decode() {
     if (!batch_result.was_graph_capture) {
         const double exec_ms =
             std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+        measured_decode_ms_ = (measured_decode_ms_ > 0.0)
+                                  ? (0.75 * measured_decode_ms_ + 0.25 * exec_ms)
+                                  : exec_ms;
         double round_ms = exec_ms + 2.5;
         if (has_batch_prev_step_end_) {
             const double full_ms =

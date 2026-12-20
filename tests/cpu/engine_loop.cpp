@@ -2404,6 +2404,37 @@ void test_comm_recompute_and_vram_offload_planner() {
         .safety_headroom_bytes = 6u * k_gib,
     });
     SEPPIA_TEST_CHECK(!tight_gpu.place_ple_in_vram);
+
+    // 4) Lagrangian dual joint resource planner on 95.6 GiB Blackwell (73 GiB post-weights)
+    // vs tight 24 GiB post-weights GPU:
+    const plan::JointPlanResult jp_g4 = plan::solve_joint_plan({
+        .usable_vram_bytes = 73u * k_gib,
+        .usable_pin_ram_bytes = 140u * k_gib,
+        .ple_bytes = 11u * k_gib,
+        .kv_page_bytes = 168960u,
+        .checkpoint_bytes = 66u * k_mib,
+        .slot_state_bytes = 67u * k_mib,
+        .target_concurrency = 8,
+        .target_ctx_tokens = 262144,
+    });
+    SEPPIA_TEST_CHECK(jp_g4.feasible);
+    SEPPIA_TEST_CHECK(jp_g4.place_ple_in_vram);
+    SEPPIA_TEST_CHECK(jp_g4.reserved_kv_pages >= 65536);
+    SEPPIA_TEST_CHECK(jp_g4.checkpoint_slots >= 128);
+    SEPPIA_TEST_CHECK(jp_g4.host_kv_budget_bytes >= 64u * k_gib);
+
+    const plan::JointPlanResult jp_tight = plan::solve_joint_plan({
+        .usable_vram_bytes = 20u * k_gib,
+        .usable_pin_ram_bytes = 48u * k_gib,
+        .ple_bytes = 11u * k_gib,
+        .kv_page_bytes = 168960u,
+        .checkpoint_bytes = 66u * k_mib,
+        .slot_state_bytes = 67u * k_mib,
+        .target_concurrency = 4,
+        .target_ctx_tokens = 131072,
+    });
+    SEPPIA_TEST_CHECK(jp_tight.feasible);
+    SEPPIA_TEST_CHECK(!jp_tight.place_ple_in_vram);
 }
 
 }  // namespace

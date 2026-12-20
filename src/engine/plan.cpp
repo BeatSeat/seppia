@@ -43,8 +43,8 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         std::max(1, math::ceil_div(std::max(page_tokens, in.target_ctx_tokens), page_tokens));
     int reserved_pages = target_pages;
     if (req_slots > 1 && sp.kv_page_bytes > 0) {
-        const std::size_t multi_kv_budget = avail_vram / 2;
-        const std::size_t max_multi_pages = 65536u;  // 1,048,576 shared KV tokens (4x 262K)
+        const std::size_t multi_kv_budget = (avail_vram * 3) / 5;
+        const std::size_t max_multi_pages = 131072u;  // 2,097,152 shared KV tokens (8x 262K)
         const std::size_t want_multi = std::min(
             max_multi_pages,
             static_cast<std::size_t>(req_slots) * static_cast<std::size_t>(target_pages));
@@ -403,10 +403,21 @@ int chunk_tokens(const ChunkInput& in) noexcept {
     if (in.active_decode_slots >= 1) {
         if (in.itl_target_ms > 0 && std::isfinite(in.measured_prefill_tok_s) &&
             in.measured_prefill_tok_s > 0.0) {
-            const int raw = static_cast<int>(
-                (static_cast<double>(in.itl_target_ms) * in.measured_prefill_tok_s) / 1000.0);
+            const double dec_ms = (in.measured_decode_ms > 0.0)
+                                      ? std::clamp(in.measured_decode_ms, 2.0,
+                                                   0.75 * static_cast<double>(in.itl_target_ms))
+                                      : 0.0;
+            const double pre_budget_ms =
+                std::max(6.0, 0.90 * static_cast<double>(in.itl_target_ms) - dec_ms);
+            const double ctx_factor =
+                1.0 + 0.35 * (static_cast<double>(std::max(0, in.start_pos)) / 100000.0);
+            const double eff_tok_s = in.measured_prefill_tok_s / ctx_factor;
+            const int raw = static_cast<int>((pre_budget_ms * eff_tok_s) / 1000.0);
             const int aligned = (raw / k_itl_chunk_align_tokens) * k_itl_chunk_align_tokens;
-            cap = std::clamp(aligned, std::min(k_min_itl_chunk_tokens, base_cap), base_cap);
+            const int min_chunk = (in.start_pos >= 100000 && in.active_decode_slots >= 4)
+                                      ? 256
+                                      : k_min_itl_chunk_tokens;
+            cap = std::clamp(aligned, std::min(min_chunk, base_cap), base_cap);
         } else if (in.active_decode_slots >= 4) {
             cap = std::min(base_cap, 1024);
         }
@@ -495,9 +506,119 @@ RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept
         (in.prefill_tok_s > 100.0) ? std::clamp(in.prefill_tok_s, 500.0, 200000.0) : 10000.0;
 
     out.comm_s = fixed_s + static_cast<double>(transfer_bytes) / (bw_gb_s * 1e9);
-    out.recompute_s = static_cast<double>(delta_tokens) / prefill_tok_s;
+    const double externality_mult =
+        1.0 + std::max(0.0, in.itl_externality_beta) *
+                  static_cast<double>(std::max(0, in.active_decode_slots));
+    out.recompute_s = externality_mult * (static_cast<double>(delta_tokens) / prefill_tok_s);
     out.should_restore = out.comm_s < out.recompute_s;
     return out;
+}
+
+JointPlanResult solve_joint_plan(const JointPlanInput& in) noexcept {
+    JointPlanResult best{};
+    const int page_tokens = std::max(1, in.page_tokens);
+    const int b_target = std::max(1, in.target_concurrency);
+    const int min_kv_pages =
+        std::max(1, math::ceil_div(std::max(page_tokens, in.target_ctx_tokens), page_tokens));
+    const std::size_t fixed_slots =
+        static_cast<std::size_t>(b_target) * in.slot_state_bytes +
+        static_cast<std::size_t>(64) * in.verify_row_bytes;
+    const std::size_t base_need = vram::sat_add(in.safety_headroom_bytes, fixed_slots);
+    if (in.usable_vram_bytes <= base_need || in.kv_page_bytes == 0) return best;
+
+    const double ext_mult = 1.0 + std::max(0.0, in.itl_externality_beta) * std::max(0, b_target - 1);
+    const double pre_ms_per_page =
+        (1000.0 * static_cast<double>(page_tokens) / std::max(500.0, in.prefill_tok_s)) * ext_mult;
+    const double ws_pages = std::max(
+        static_cast<double>(min_kv_pages),
+        static_cast<double>(b_target) * (1.0 - std::clamp(in.prefix_share_ratio, 0.0, 0.9)) *
+            static_cast<double>(min_kv_pages));
+    const double ckpt_ws = std::max(16.0, static_cast<double>(b_target) * 16.0);
+    const double kv_peak_ms_s = 0.5 * ws_pages * pre_ms_per_page;
+    const double ckpt_peak_ms_s = 4.0 * 500.0;
+    const double ple_ms_s =
+        (0.025 + (128.0 * 72.0) / (std::max(4.0, in.pcie_gb_s) * 1e6)) *
+        std::max(1.0, in.expected_decode_steps_s);
+
+    const std::size_t kv_max_pages =
+        std::max<std::size_t>(static_cast<std::size_t>(min_kv_pages),
+                              static_cast<std::size_t>(b_target) * static_cast<std::size_t>(min_kv_pages));
+    const double gib = static_cast<double>(std::size_t{1} << 30);
+
+    for (const bool ple_vram : {false, true}) {
+        if (ple_vram && in.ple_bytes == 0) continue;
+        const std::size_t ple_cost = ple_vram ? in.ple_bytes : 0;
+        if (in.usable_vram_bytes <= vram::sat_add(base_need, ple_cost)) continue;
+        const std::size_t pool_vram = in.usable_vram_bytes - base_need - ple_cost;
+        const std::size_t min_kv_bytes =
+            vram::mul_div_floor(static_cast<std::size_t>(min_kv_pages), in.kv_page_bytes, 1);
+        if (pool_vram < min_kv_bytes) continue;
+
+        const double s_kv_gib = static_cast<double>(in.kv_page_bytes) / gib;
+        const double s_ck_gib = static_cast<double>(std::max<std::size_t>(1, in.checkpoint_bytes)) / gib;
+        auto eval_mu = [&](double mu, int& out_kv, int& out_ck) -> std::size_t {
+            double n_kv = static_cast<double>(min_kv_pages);
+            if (mu > 1e-9) {
+                const double ratio_kv = (kv_peak_ms_s / ws_pages) / (mu * s_kv_gib);
+                if (ratio_kv > 1.0) n_kv = std::max(n_kv, ws_pages * std::log(ratio_kv));
+            } else {
+                n_kv = static_cast<double>(kv_max_pages);
+            }
+            out_kv = static_cast<int>(std::clamp(n_kv, static_cast<double>(min_kv_pages),
+                                                 static_cast<double>(kv_max_pages)));
+            double n_ck = 0.0;
+            if (in.checkpoint_bytes > 0 && in.max_checkpoint_slots > 0) {
+                if (mu > 1e-9) {
+                    const double ratio_ck = (ckpt_peak_ms_s / ckpt_ws) / (mu * s_ck_gib);
+                    if (ratio_ck > 1.0) n_ck = ckpt_ws * (std::sqrt(ratio_ck) - 1.0);
+                } else {
+                    n_ck = static_cast<double>(in.max_checkpoint_slots);
+                }
+                out_ck = static_cast<int>(
+                    std::clamp(n_ck, 0.0, static_cast<double>(in.max_checkpoint_slots)));
+            } else {
+                out_ck = 0;
+            }
+            return vram::sat_add(
+                vram::mul_div_floor(static_cast<std::size_t>(out_kv), in.kv_page_bytes, 1),
+                vram::mul_div_floor(static_cast<std::size_t>(out_ck), in.checkpoint_bytes, 1));
+        };
+
+        double lo = 0.0;
+        double hi = 1e6;
+        int kv_p = min_kv_pages;
+        int ck_p = 0;
+        for (int it = 0; it < 32; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            int t_kv = 0, t_ck = 0;
+            if (eval_mu(mid, t_kv, t_ck) > pool_vram) {
+                lo = mid;
+            } else {
+                hi = mid;
+                kv_p = t_kv;
+                ck_p = t_ck;
+            }
+        }
+        const double u_kv = kv_peak_ms_s * (1.0 - std::exp(-static_cast<double>(kv_p) / ws_pages));
+        const double u_ck =
+            ckpt_peak_ms_s * (static_cast<double>(ck_p) / (static_cast<double>(ck_p) + ckpt_ws));
+        const double total_u = u_kv + u_ck + (ple_vram ? ple_ms_s : 0.0);
+
+        if (!best.feasible || total_u > best.expected_utility_ms_s) {
+            best.feasible = true;
+            best.place_ple_in_vram = ple_vram;
+            best.reserved_kv_pages = kv_p;
+            best.checkpoint_slots = ck_p;
+            best.max_spec_verify_rows = 64;
+            const std::size_t host_ple = ple_vram ? 0 : in.ple_bytes;
+            const std::size_t rem_ram =
+                in.usable_pin_ram_bytes > host_ple ? (in.usable_pin_ram_bytes - host_ple) : 0;
+            best.host_kv_budget_bytes = std::min(rem_ram, std::size_t{128} << 30);
+            best.shadow_price_ms_per_gib = hi;
+            best.expected_utility_ms_s = total_u;
+        }
+    }
+    return best;
 }
 
 OffloadPlanResult plan_offload(const OffloadPlanInput& in) noexcept {

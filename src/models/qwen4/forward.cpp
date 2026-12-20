@@ -2158,13 +2158,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool fork_shared = static_cast<bool>(state_->aux_stream);
         if (fork_shared) {
             state_->fork_event.record(main_stream);
-            if (early_aux_fork) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-                run_shared();
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-            }
         }
         kernels::dense::router(
             {.x_bf16 = x.data, .m = tokens, .w_bf16 = lw.moe.router_w, .idx = top_idx.data,
@@ -2176,6 +2169,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
              .extra_row_w_bf16 = piggyback_gate ? lw.moe.shared_gate_inp.data : nullptr,
              .extra_row_out_bf16 = piggyback_gate ? shared_gate.data : nullptr},
             cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        // Enqueue aux_stream shared expert right after router so router never contends with
+        // shared_gate+up/down Split-K CTAs on the critical path, while still overlapping MoE!
+        if (fork_shared && early_aux_fork) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+            run_shared();
+            state_->join_event.record(state_->aux_stream.get());
+            c.stream = main_stream;
+        }
         if (mask_inactive_rows && tokens > 1 && !cache.active() &&
             state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,

@@ -74,6 +74,7 @@ struct ChunkInput {
     int active_decode_slots = 0;
     int itl_target_ms = 0;
     double measured_prefill_tok_s = 0.0;
+    double measured_decode_ms = 0.0;
     int vision_tile_px = 40;
     std::span<const PromptImage> images{};
 };
@@ -99,6 +100,8 @@ struct RestoreCostInput {
     bool is_disk = false;
     double restore_gb_s = 0.0;
     double prefill_tok_s = 0.0;
+    int active_decode_slots = 0;
+    double itl_externality_beta = 0.75;
 };
 static_assert(std::is_trivially_copyable_v<RestoreCostInput>);
 
@@ -110,6 +113,41 @@ struct RestoreCostDecision {
 static_assert(std::is_trivially_copyable_v<RestoreCostDecision>);
 
 RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept;
+
+struct JointPlanInput {
+    std::size_t usable_vram_bytes = 0;
+    std::size_t usable_pin_ram_bytes = 0;
+    std::size_t ple_bytes = 0;
+    std::size_t kv_page_bytes = 168960;
+    std::size_t checkpoint_bytes = std::size_t{66} << 20;
+    std::size_t slot_state_bytes = std::size_t{67} << 20;
+    std::size_t verify_row_bytes = std::size_t{4} << 20;
+    std::size_t safety_headroom_bytes = std::size_t{6} << 30;
+    int target_concurrency = 8;
+    int target_ctx_tokens = 262144;
+    int page_tokens = 16;
+    int max_checkpoint_slots = 256;
+    double prefix_share_ratio = 0.45;
+    double prefill_tok_s = 14000.0;
+    double pcie_gb_s = 24.0;
+    double expected_decode_steps_s = 120.0;
+    double itl_externality_beta = 0.75;
+};
+static_assert(std::is_trivially_copyable_v<JointPlanInput>);
+
+struct JointPlanResult {
+    bool feasible = false;
+    bool place_ple_in_vram = false;
+    int reserved_kv_pages = 0;
+    int checkpoint_slots = 0;
+    int max_spec_verify_rows = 64;
+    std::size_t host_kv_budget_bytes = 0;
+    double shadow_price_ms_per_gib = 0.0;
+    double expected_utility_ms_s = 0.0;
+};
+static_assert(std::is_trivially_copyable_v<JointPlanResult>);
+
+JointPlanResult solve_joint_plan(const JointPlanInput& in) noexcept;
 
 struct OffloadPlanInput {
     std::size_t free_vram_bytes = 0;

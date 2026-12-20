@@ -215,6 +215,7 @@ class KvPool {
         uint64_t tenant_ns = 0;
         uint64_t tier_store_id = 0;
         uint64_t last_used_tick = 0;
+        float hit_ema = 1.0f;
         bool is_alive = false;
         bool is_in_evict_queue = false;
         bool is_intermediate_checkpoint = false;
