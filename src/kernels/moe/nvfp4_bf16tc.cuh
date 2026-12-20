@@ -1169,10 +1169,11 @@ inline bool nvfp4_res2_mma_enabled() noexcept {
     return enabled;
 }
 
-#if SEPPIA_HAS_SM120_FAMILY
+#ifdef SEPPIA_NVFP4_RES2_SM120A
 __device__ __forceinline__ void mma_m16n8k64_nvfp4_s00(float (&d)[4], const uint32_t (&a)[4],
                                                        uint32_t b0, uint32_t b1, uint32_t sfa,
                                                        uint32_t sfb) {
+#if SEPPIA_HAS_SM120_FAMILY
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col"
         ".f32.e2m1.e2m1.f32.ue4m3 "
@@ -1181,6 +1182,14 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_s00(float (&d)[4], const uint
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "n"(0), "n"(0), "r"(sfb), "n"(0), "n"(0));
+#else
+    (void)d;
+    (void)a;
+    (void)b0;
+    (void)b1;
+    (void)sfa;
+    (void)sfb;
+#endif
 }
 
 struct alignas(16) Nvfp4Res2Tile {
@@ -1231,9 +1240,14 @@ __device__ __forceinline__ void load_nvfp4_res2_tile128_to_smem(
         active ? nvfp4::f32_to_ue4m3_rn(blk_amax1 * row_scale * (1.0f / nvfp4::k_e2m1_max)) : 0u;
     const float s1_deq = fp8x::e4m3_pos_to_f32(s1_u8);
     const float inv_q1 = (s1_u8 > 0u && s1_deq > 0.0f) ? (row_scale / s1_deq) : 0.0f;
+#if SEPPIA_HAS_SM120_FAMILY
     const uint32_t q1 = nvfp4::f32x8_to_e2m1x8(f[0] * inv_q1, f[1] * inv_q1, f[2] * inv_q1,
                                                f[3] * inv_q1, f[4] * inv_q1, f[5] * inv_q1,
                                                f[6] * inv_q1, f[7] * inv_q1);
+#else
+    (void)inv_q1;
+    const uint32_t q1 = 0u;
+#endif
     tile.q1[row][hl] = q1;
     if ((hl & 1) == 0) tile.s1[row][hl >> 1] = s1_u8;
 
@@ -1255,9 +1269,14 @@ __device__ __forceinline__ void load_nvfp4_res2_tile128_to_smem(
         active ? nvfp4::f32_to_ue4m3_rn(blk_amax2 * (1.0f / nvfp4::k_e2m1_max)) : 0u;
     const float s2_deq = fp8x::e4m3_pos_to_f32(s2_u8);
     const float inv_q2 = (s2_u8 > 0u && s2_deq > 0.0f) ? __frcp_rn(s2_deq) : 0.0f;
+#if SEPPIA_HAS_SM120_FAMILY
     const uint32_t q2 = nvfp4::f32x8_to_e2m1x8(r[0] * inv_q2, r[1] * inv_q2, r[2] * inv_q2,
                                                r[3] * inv_q2, r[4] * inv_q2, r[5] * inv_q2,
                                                r[6] * inv_q2, r[7] * inv_q2);
+#else
+    (void)inv_q2;
+    const uint32_t q2 = 0u;
+#endif
     tile.q2[row][hl] = q2;
     if ((hl & 1) == 0) tile.s2[row][hl >> 1] = s2_u8;
 }
@@ -1694,7 +1713,7 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_col_tiles, sms * 8));
     const bool smem_wl = (wl == nullptr);
-#if SEPPIA_HAS_SM120_FAMILY
+#ifdef SEPPIA_NVFP4_RES2_SM120A
     if (nvfp4_res2_mma_enabled() && (shape.hidden % 128) == 0 && (shape.inter % 16) == 0) {
         for_bools(
             [&](auto split_c, auto soft_c, auto smem_c, auto evict_c) {
@@ -1766,7 +1785,7 @@ inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     const int n_row_tiles = (shape.hidden + 63) >> 6;
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_row_tiles, sms * 8));
-#if SEPPIA_HAS_SM120_FAMILY
+#ifdef SEPPIA_NVFP4_RES2_SM120A
     if (nvfp4_res2_mma_enabled() && (shape.inter % 128) == 0 && (shape.hidden % 16) == 0) {
         dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
             constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;

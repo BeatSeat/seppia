@@ -5,6 +5,7 @@
 #endif
 
 #define SEPPIA_NVFP4_BF16TC_NS sm120a
+#define SEPPIA_NVFP4_RES2_SM120A 1
 #include "kernels/moe/nvfp4_bf16tc.cuh"
 
 #include <cstdint>
