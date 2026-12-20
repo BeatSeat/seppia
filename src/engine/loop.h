@@ -237,6 +237,7 @@ class Loop {
                              const models::PrefillResult& result, bool allow_solo_spec);
     void step_prefill(ActiveReq& ar);
     void step_prefill_batch(std::size_t leader_idx, int decode_count);
+    void step_mixed_batch(std::size_t leader_idx);
     bool step_solo_spec(ActiveReq& active_req);
     void step_batched_decode();
     static draft::ProposeSlot make_propose_slot(const ActiveReq& active_req,

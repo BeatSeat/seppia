@@ -693,7 +693,8 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                             const int32_t* mrope_thw, bool any_sparse, bool sparse_qsa,
                             bool has_deferred, bool stash_k_idx, const int8_t* tree_depth,
                             __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
-                            __nv_bfloat16* q_idx, __nv_bfloat16* k_idx, __nv_bfloat16* attn_out) {
+                            __nv_bfloat16* q_idx, __nv_bfloat16* k_idx, __nv_bfloat16* attn_out,
+                            int sms) {
     auto sel_blocks = ((any_sparse || c.is_measuring()) && d.top_blocks > 0)
                           ? c.alloc<int32_t>(tokens, d.top_blocks)
                           : nn::Tensor<int32_t>{};
@@ -701,6 +702,11 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
         if (d.top_blocks > 0) {
             auto sel_sc = c.scope();
             (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks, pos_dev == nullptr));
+        }
+        if (is_packed) {
+            auto dec_sc = c.scope();
+            (void)c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(
+                std::min(tokens, kernels::attn::k_gqa_max_m), shape));
         }
         return;
     }
@@ -767,6 +773,26 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
         const bool direct_bf16 =
             (!has_deferred && pos_dev == nullptr && sl.start_pos == 0 && kv::is_sealed(st.kv_fmt));
         const bool use_paged = !direct_bf16 && sl.block_table != nullptr;
+        if (is_packed && !direct_bf16 && pos_dev == nullptr &&
+            sl.tokens <= kernels::attn::k_gqa_max_m) {
+            auto dec_sc = c.scope();
+            auto dec_ws = c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(sl.tokens, shape));
+            kernels::attn::gqa_decode(
+                {.q = q_s, .gate = row_ptr(gate_ptr, sl.offset, gate_rs),
+                 .gate_head_stride = gate_hs, .gate_row_stride = gate_rs, .m = sl.tokens,
+                 .format = st.kv_fmt, .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
+                 .aux_cache = st.kv_aux[full_idx], .k_sink = kv.k_sink, .v_sink = kv.v_sink,
+                 .k_win = kv.k_win, .v_win = kv.v_win, .pos0 = sl.start_pos, .pos_dev = nullptr,
+                 .max_ctx_tokens = st.max_ctx,
+                 .selected_blocks = use_sparse_s ? sel_blocks.data : nullptr,
+                 .top_blocks = use_sparse_s ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
+                 .budget_tokens = d.idx_budget, .scratch = dec_ws.data,
+                 .scratch_bytes = dec_ws.bytes, .out = row_ptr(attn_out, sl.offset, q_dim),
+                 .tree_attn_mask = nullptr, .block_table = use_paged ? sl.block_table : nullptr,
+                 .max_pages = use_paged ? st.max_pages_per_slot : 0, .shape = shape, .sms = sms},
+                c.stream);
+            continue;
+        }
         kernels::attn::gqa_prefill(
             {.q = q_s, .gate = row_ptr(gate_ptr, sl.offset, gate_rs), .gate_head_stride = gate_hs,
              .gate_row_stride = gate_rs, .format = direct_bf16 ? kv::Format::bf16 : st.kv_fmt,
@@ -1772,13 +1798,22 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
             }
             for (const PrefillSlotSlice& sl : slices) {
                 float* const rec_slot = gdn_rec_slot_ptr(*state_, gi, sl.slot_id);
-                kernels::gdn::prefill(
-                    shape, row_ptr(q_ptr, sl.offset, qkv_dim), row_ptr(k_ptr, sl.offset, qkv_dim),
-                    row_ptr(v_ptr, sl.offset, qkv_dim), qkv_dim, qkv_dim, qkv_dim,
-                    row_ptr(g_buf.data, sl.offset, shape.v_heads),
-                    row_ptr(beta_buf.data, sl.offset, shape.v_heads), rec_slot, rec_slot,
-                    row_ptr(core_out.data, sl.offset, val_dim), sl.tokens, c.stream, wy_buf.data,
-                    wy_bytes);
+                if (sl.tokens <= 16) {
+                    kernels::gdn::recurrent_step(
+                        shape, row_ptr(q_ptr, sl.offset, qkv_dim),
+                        row_ptr(k_ptr, sl.offset, qkv_dim), row_ptr(v_ptr, sl.offset, qkv_dim),
+                        qkv_dim, qkv_dim, qkv_dim, row_ptr(g_buf.data, sl.offset, shape.v_heads),
+                        row_ptr(beta_buf.data, sl.offset, shape.v_heads), rec_slot, rec_slot,
+                        row_ptr(core_out.data, sl.offset, val_dim), sl.tokens, c.stream);
+                } else {
+                    kernels::gdn::prefill(
+                        shape, row_ptr(q_ptr, sl.offset, qkv_dim),
+                        row_ptr(k_ptr, sl.offset, qkv_dim), row_ptr(v_ptr, sl.offset, qkv_dim),
+                        qkv_dim, qkv_dim, qkv_dim, row_ptr(g_buf.data, sl.offset, shape.v_heads),
+                        row_ptr(beta_buf.data, sl.offset, shape.v_heads), rec_slot, rec_slot,
+                        row_ptr(core_out.data, sl.offset, val_dim), sl.tokens, c.stream,
+                        wy_buf.data, wy_bytes);
+                }
             }
         }
     }
@@ -2014,7 +2049,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
         qsa_run_prefill_slices(c, *state_, lw, model_, d, shape, full_idx, proj, slices, is_packed,
                                tokens, pos_dev, mrope_thw, any_sparse, sparse_qsa,
                                deferred != nullptr, stash_k_idx, tree_depth, q.data, k.data, v.data,
-                               q_idx.data, k_idx.data, attn_out.data);
+                               q_idx.data, k_idx.data, attn_out.data, cfg_.facts.sms);
     }
 
     emit_attn_out(c, lw.qsa.o, attn_out, out, false, hc_write);

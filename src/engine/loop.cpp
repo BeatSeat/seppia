@@ -1133,6 +1133,341 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     }
 }
 
+void Loop::step_mixed_batch(std::size_t leader_idx) {
+    discard_pending_batch_draft();
+    ActiveReq* leader = (leader_idx < active_.size()) ? active_[leader_idx].get() : nullptr;
+    for (std::size_t i = active_.size(); i-- > 0;) {
+        if (active_[i]->req->cancel.is_requested()) {
+            if (active_[i].get() == leader) leader = nullptr;
+            finish_active(i, FinishReason::cancelled, !active_[i]->is_prefilling);
+        }
+    }
+    if (leader == nullptr) {
+        for (const auto& entry : active_) {
+            if (entry->is_prefilling) {
+                leader = entry.get();
+                break;
+            }
+        }
+        if (leader == nullptr) return;
+    }
+    if (!leader->req->images.empty()) {
+        step_prefill(*leader);
+        return;
+    }
+
+    std::vector<ActiveReq*> prefill_cands;
+    prefill_cands.reserve(active_.size());
+    prefill_cands.push_back(leader);
+    std::vector<ActiveReq*> other_prefills;
+    std::vector<ActiveReq*> decode_cands;
+    other_prefills.reserve(active_.size());
+    decode_cands.reserve(active_.size());
+    for (const auto& entry : active_) {
+        if (entry.get() == leader) continue;
+        if (entry->is_prefilling) {
+            if (entry->req->images.empty()) other_prefills.push_back(entry.get());
+        } else if (!entry->all_tokens.empty() && entry->req->forced_owned.empty() &&
+                   entry->slot_id >= 0 && entry->slot_id < batch_spec_.max_slots) {
+            decode_cands.push_back(entry.get());
+        }
+    }
+    if (decode_cands.empty()) {
+        if (other_prefills.empty()) step_prefill(*leader);
+        else step_prefill_batch(leader_idx, 0);
+        return;
+    }
+    std::stable_sort(other_prefills.begin(), other_prefills.end(),
+                     [](const ActiveReq* lhs, const ActiveReq* rhs) {
+                         return (lhs->target_prefill_tokens - lhs->prefill_pos) <
+                                (rhs->target_prefill_tokens - rhs->prefill_pos);
+                     });
+    prefill_cands.insert(prefill_cands.end(), other_prefills.begin(), other_prefills.end());
+
+    const int decode_count = static_cast<int>(decode_cands.size());
+    const int cap_for_prefill =
+        std::max(1, batch_spec_.packed_prefill_cap_tokens - decode_count);
+    int total_remaining_tokens = 0;
+    for (const ActiveReq* ar : prefill_cands) {
+        total_remaining_tokens += std::max(0, ar->target_prefill_tokens - ar->prefill_pos);
+    }
+    int budget_tokens = std::min(
+        plan::chunk_tokens(plan::ChunkInput{
+            .start_pos = 0,
+            .prompt_tokens = total_remaining_tokens,
+            .prefill_chunk_tokens = cfg_.prefill_chunk_tokens,
+            .active_decode_slots = decode_count,
+            .itl_target_ms = cfg_.itl_target_ms,
+            .measured_prefill_tok_s = measured_prefill_tok_s_,
+            .measured_decode_ms = measured_decode_ms_,
+            .vision_tile_px = runtime_.vision_tile_px(),
+        }),
+        cap_for_prefill);
+
+    struct PackedPrefillItem {
+        ActiveReq* active_req = nullptr;
+        SplitPlan split{};
+        int extra_pages = 0;
+        std::vector<int32_t> pages;
+    };
+    struct PackedDecodeItem {
+        ActiveReq* active_req = nullptr;
+        int start_pos = 0;
+        int extra_pages = 0;
+        bool record_taps = false;
+        std::vector<int32_t> pages;
+    };
+
+    const int page_tokens = kv_pool_.config().page_tokens;
+    std::vector<PackedPrefillItem> packed_prefill;
+    packed_prefill.reserve(prefill_cands.size());
+    for (ActiveReq* ar : prefill_cands) {
+        if (budget_tokens <= 0) break;
+        const int remaining = ar->target_prefill_tokens - ar->prefill_pos;
+        if (remaining <= 0) continue;
+        const SplitPlan split = plan_prefill_split(*ar, std::min(remaining, budget_tokens));
+        if (split.chunk <= 0) continue;
+        const int need_pages = math::ceil_div(split.next_pos, page_tokens);
+        const int cur_pages = static_cast<int>(kv_pool_.slot_pages(ar->slot_id).size());
+        packed_prefill.push_back(
+            PackedPrefillItem{ar, split, std::max(0, need_pages - cur_pages), {}});
+        budget_tokens -= split.chunk;
+    }
+    if (packed_prefill.empty()) {
+        step_prefill(*leader);
+        return;
+    }
+
+    const draft::SlotCaps dcaps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
+    const int max_neural_slots =
+        std::min(batch_spec_.max_neural_spec_slots, dcaps.max_neural_slots);
+    const int max_suffix_slots =
+        std::min(batch_spec_.max_suffix_spec_slots, dcaps.max_suffix_slots);
+    const bool drafter_has_taps = (drafter_ != nullptr && drafter_->has_taps());
+
+    std::vector<PackedDecodeItem> packed_decode;
+    packed_decode.reserve(decode_cands.size());
+    for (ActiveReq* ar : decode_cands) {
+        const int start_pos = std::max(0, ar->seq_tokens - 1);
+        const int need_pages = math::ceil_div(start_pos + 1, page_tokens);
+        const int cur_pages = static_cast<int>(kv_pool_.slot_pages(ar->slot_id).size());
+        const bool rec_taps = drafter_has_taps && ar->slot_id < max_neural_slots;
+        packed_decode.push_back(
+            PackedDecodeItem{ar, start_pos, std::max(0, need_pages - cur_pages), rec_taps, {}});
+    }
+
+    std::vector<KvStepReserveRequest> reserve_reqs;
+    reserve_reqs.reserve(packed_prefill.size() + packed_decode.size());
+    for (const PackedPrefillItem& item : packed_prefill) {
+        if (item.extra_pages > 0) {
+            reserve_reqs.push_back(KvStepReserveRequest{item.active_req->slot_id, item.extra_pages});
+        }
+    }
+    for (const PackedDecodeItem& item : packed_decode) {
+        if (item.extra_pages > 0) {
+            reserve_reqs.push_back(KvStepReserveRequest{item.active_req->slot_id, item.extra_pages});
+        }
+    }
+    if (!reserve_reqs.empty()) {
+        std::vector<KvStepAllocation> allocs;
+        if (!ensure_pages_for_step(reserve_reqs, allocs)) {
+            step_prefill(*leader);
+            return;
+        }
+    }
+
+    for (PackedPrefillItem& item : packed_prefill) {
+        item.active_req->next_checkpoint_split_idx = item.split.next_split_idx;
+        if (item.extra_pages > 0) sync_slot_pages(item.active_req->slot_id);
+        if (item.active_req->prefill_pos > 0) ensure_sealkv_private_page(*item.active_req);
+        item.pages = kv_pool_.slot_pages(item.active_req->slot_id);
+    }
+    for (PackedDecodeItem& item : packed_decode) {
+        if (item.extra_pages > 0) sync_slot_pages(item.active_req->slot_id);
+        ensure_sealkv_private_page(*item.active_req);
+        item.pages = kv_pool_.slot_pages(item.active_req->slot_id);
+    }
+
+    std::vector<models::PrefillRequest> reqs;
+    reqs.reserve(packed_prefill.size() + packed_decode.size());
+    for (const PackedPrefillItem& item : packed_prefill) {
+        reqs.push_back(models::PrefillRequest{
+            .tokens = std::span<const int32_t>(
+                item.active_req->all_tokens.data() + item.active_req->prefill_pos,
+                static_cast<std::size_t>(item.split.chunk)),
+            .images = {},
+            .start_pos = item.active_req->prefill_pos,
+            .record_taps = drafter_has_taps,
+            .cancel = item.active_req->req->cancel,
+            .slot_id = item.active_req->slot_id,
+            .page_ids = item.pages,
+            .total_seq_tokens = item.split.next_pos,
+            .wants_logits = item.split.is_final,
+            .is_decode = false,
+        });
+    }
+    for (const PackedDecodeItem& item : packed_decode) {
+        reqs.push_back(models::PrefillRequest{
+            .tokens = std::span<const int32_t>(&item.active_req->all_tokens.back(), 1),
+            .images = {},
+            .start_pos = item.start_pos,
+            .record_taps = item.record_taps,
+            .cancel = item.active_req->req->cancel,
+            .slot_id = item.active_req->slot_id,
+            .page_ids = item.pages,
+            .total_seq_tokens = item.start_pos + 1,
+            .wants_logits = true,
+            .is_decode = true,
+        });
+    }
+
+    const auto t0 = now();
+    const std::vector<models::PrefillResult> results = runtime_.prefill_batch(reqs, drafter_);
+    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    SEPPIA_CHECK(results.size() == reqs.size(),
+                 "engine::Loop::step_mixed_batch: result count mismatch");
+    int prefill_processed = 0;
+    for (std::size_t i = 0; i < packed_prefill.size(); ++i) {
+        prefill_processed += results[i].processed_tokens;
+    }
+    if (dt_s > 0.0 && prefill_processed > 0) {
+        measured_prefill_tok_s_ = static_cast<double>(prefill_processed) / dt_s;
+    }
+
+    // Batched 1-sync sampling for all piggybacked decode slots directly out of dev_batch_logits.
+    const int n_dec = static_cast<int>(packed_decode.size());
+    std::array<models::SlotInput, models::k_max_active_slots> dec_inputs{};
+    std::array<models::SlotSampling, models::k_max_active_slots> dec_sampling{};
+    const int bitmask_words = kernels::head::bitmask_words(runtime_.vocab_size());
+    const int bitmask_stride_words = kernels::head::bitmask_stride_words(runtime_.vocab_size());
+    bool any_bitmask = false;
+    int max_row_idx = 0;
+    for (int di = 0; di < n_dec; ++di) {
+        const auto uidx = static_cast<std::size_t>(di);
+        ActiveReq& ar = *packed_decode[uidx].active_req;
+        dec_inputs[uidx] = models::SlotInput{
+            .slot_id = ar.slot_id,
+            .token_id = ar.all_tokens.back(),
+            .seq_tokens = packed_decode[uidx].start_pos,
+            .new_page_id = -1,
+            .new_logical_page = -1,
+            .draft_tokens = 0,
+            .offset_rows = ar.slot_id,
+        };
+        max_row_idx = std::max(max_row_idx, ar.slot_id);
+        models::SlotSampling scfg = build_slot_sampling(ar, false);
+        if (scfg.has_bitmask && ar.req->sampling.constraint != nullptr &&
+            ar.req->sampling.constraint->is_active() && bitmask_words > 0) {
+            if (!any_bitmask) {
+                const std::size_t req_w =
+                    static_cast<std::size_t>(n_dec) * static_cast<std::size_t>(bitmask_stride_words);
+                if (packed_grammar_bitmasks_.size() < req_w) {
+                    packed_grammar_bitmasks_.resize(req_w, 0xFFFFFFFFu);
+                }
+                std::fill_n(packed_grammar_bitmasks_.data(), req_w, 0xFFFFFFFFu);
+                any_bitmask = true;
+            }
+            uint32_t* dst_bm =
+                packed_grammar_bitmasks_.data() +
+                uidx * static_cast<std::size_t>(bitmask_stride_words);
+            if (!ar.req->sampling.constraint->fill_bitmask(dst_bm, bitmask_words)) {
+                scfg.has_bitmask = false;
+            }
+        } else {
+            scfg.has_bitmask = false;
+        }
+        dec_sampling[uidx] = scfg;
+    }
+
+    const models::BatchResult dec_batch_res = runtime_.sample_batch_logits(models::BatchRequest{
+        .bucket_slots = n_dec,
+        .verify_bucket_rows = 0,
+        .active_slots = n_dec,
+        .total_rows = max_row_idx + 1,
+        .slots = std::span<const models::SlotInput>(dec_inputs.data(),
+                                                    static_cast<std::size_t>(n_dec)),
+        .sampling = std::span<const models::SlotSampling>(dec_sampling.data(),
+                                                          static_cast<std::size_t>(n_dec)),
+        .bitmasks_host = any_bitmask ? packed_grammar_bitmasks_.data() : nullptr,
+        .bitmask_stride_words = any_bitmask ? bitmask_stride_words : 0,
+        .record_taps = false,
+        .allow_graph = false,
+    });
+    const bool have_batched_sample =
+        static_cast<int>(dec_batch_res.slot_errors.size()) >= n_dec &&
+        static_cast<int>(dec_batch_res.sampled_tokens.size()) > max_row_idx;
+
+    for (std::size_t i = 0; i < packed_prefill.size(); ++i) {
+        finish_prefill_slot(*packed_prefill[i].active_req, packed_prefill[i].split, results[i],
+                            false);
+    }
+
+    for (int di = 0; di < n_dec; ++di) {
+        const auto uidx = static_cast<std::size_t>(di);
+        ActiveReq& ar = *packed_decode[uidx].active_req;
+        models::SlotSampleResult sres{};
+        if (have_batched_sample) {
+            sres.error = dec_batch_res.slot_errors[uidx];
+            sres.token_id = dec_batch_res.sampled_tokens[static_cast<std::size_t>(ar.slot_id)];
+            if (uidx < dec_batch_res.logprobs.size() && dec_sampling[uidx].logprobs_top_k > 0) {
+                sres.logprob = dec_batch_res.logprobs[uidx];
+            }
+        } else {
+            const uint32_t* bm_ptr =
+                (any_bitmask && dec_sampling[uidx].has_bitmask)
+                    ? (packed_grammar_bitmasks_.data() +
+                       uidx * static_cast<std::size_t>(bitmask_stride_words))
+                    : nullptr;
+            sres = runtime_.sample_slot_logits(ar.slot_id, dec_sampling[uidx], bm_ptr,
+                                               bm_ptr ? bitmask_stride_words : 0);
+        }
+
+        if (sres.error == models::SlotError::invalid_logits) {
+            for (std::size_t i = 0; i < active_.size(); ++i) {
+                if (active_[i].get() == &ar) {
+                    fail_active(i, std::make_exception_ptr(
+                                       std::runtime_error("invalid_logits during mixed decode")));
+                    break;
+                }
+            }
+            continue;
+        }
+
+        ++ar.req->rng_counter;
+        FinishReason reason = FinishReason::stop;
+        std::array<int32_t, 1> tok_arr{sres.token_id};
+        std::array<TokenLogprob, 1> lp_arr{};
+        std::span<const TokenLogprob> lp_span{};
+        if (sres.logprob.has_value()) {
+            lp_arr[0] = *sres.logprob;
+            lp_span = std::span<const TokenLogprob>(lp_arr.data(), 1);
+        }
+        const int pre_sample_seq = ar.seq_tokens;
+        const bool keep_going = commit_tokens(ar, tok_arr, lp_span, reason);
+        ar.kv_synced_tokens = std::max(0, ar.seq_tokens - 1);
+        if (keep_going) {
+            seal_and_sync(ar);
+            if (drafter_ != nullptr && ar.seq_tokens > pre_sample_seq) {
+                if (packed_decode[uidx].record_taps) {
+                    ar.neural_synced_pos = ar.seq_tokens;
+                }
+                if (ar.slot_id < max_suffix_slots) {
+                    drafter_->observe_slot(ar.slot_id, pre_sample_seq, tok_arr, nullptr,
+                                           runtime_.stream());
+                    ar.suffix_synced_pos = ar.seq_tokens;
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i < active_.size(); ++i) {
+                if (active_[i].get() == &ar) {
+                    finish_active(i, reason, true);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 void Loop::preempt_one_victim() {
     discard_pending_batch_draft();
     std::vector<KvSlotSnapshot> snaps = kv_pool_.active_slot_snapshots();
@@ -1273,6 +1608,14 @@ void Loop::worker_tick() {
         burst_idle_ && prefill_count > 0 &&
         (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
     const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
+    if (prefill_idx < active_.size() && decode_count > 0 &&
+        batch_spec_.supports_packed_prefill() && active_[prefill_idx]->req->images.empty()) {
+        has_batch_prev_step_end_ = false;
+        burst_idle_ = false;
+        step_mixed_batch(prefill_idx);
+        prefill_chunks_since_decode_ = 0;
+        return;
+    }
     if (prefill_idx < active_.size() &&
         (decode_count == 0 || drain_prefill_burst || prefill_chunks_since_decode_ == 0)) {
         has_batch_prev_step_end_ = false;

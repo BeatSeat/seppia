@@ -821,6 +821,29 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
                                                       stream_.get());
 }
 
+BatchResult Qwen4Runtime::sample_batch_logits(const BatchRequest& req) {
+    SEPPIA_CHECK(state_->dev_batch_logits != nullptr && state_->batch_sampler.is_initialized(),
+                 "qwen4::sample_batch_logits: batch pool not initialized");
+    SEPPIA_CHECK(req.active_slots > 0 && req.active_slots <= state_->max_slots,
+                 "qwen4::sample_batch_logits: invalid active_slots");
+    sync_pending_draft_prompt();
+    flush_pending_gdn_if_needed(stream_.get());
+    bool any_modifiers = false;
+    for (int b = 0; b < req.active_slots; ++b) {
+        const int sid = req.slots[static_cast<std::size_t>(b)].slot_id;
+        if (sid >= 0 && state_->batch_sampler.slot_has_modifiers(sid)) {
+            any_modifiers = true;
+            break;
+        }
+    }
+    Stream s = stream_.get();
+    state_->batch_sampler.stage_request(req, s);
+    state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size, req, s,
+                                                any_modifiers);
+    return state_->batch_sampler.download_and_commit(req, s, state_->dev_batch_logits,
+                                                     model_.vocab_size);
+}
+
 namespace {
 
 std::vector<cuda::DeviceSegment> build_qwen4_pack_segments(const State& st, const ModelConfig& model,

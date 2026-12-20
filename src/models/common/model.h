@@ -91,6 +91,7 @@ struct PrefillRequest {
     std::span<const int32_t> page_ids{};
     int total_seq_tokens = 0;
     bool wants_logits = true;
+    bool is_decode = false;
 };
 
 struct SpecRoundHook {
@@ -204,6 +205,7 @@ class ModelRuntime {
                                                 int /*bitmask_stride_words*/ = 0) {
         return {};
     }
+    virtual BatchResult sample_batch_logits(const BatchRequest& /*req*/) { return {}; }
     virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }
     virtual std::size_t pack_pages(std::span<const int32_t> /*page_ids*/,
                                    std::optional<SlotRef> /*state_slot*/, void* /*dst_dev*/,

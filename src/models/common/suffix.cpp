@@ -258,6 +258,11 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
         origin_pos_ = start_pos;
         bump_gen();
     } else if (rel < static_cast<int>(hist_.size())) {
+        if (static_cast<std::size_t>(rel) + tokens.size() == hist_.size() &&
+            std::equal(tokens.begin(), tokens.end(),
+                       hist_.begin() + static_cast<std::ptrdiff_t>(rel))) {
+            return;
+        }
         hist_.resize(static_cast<std::size_t>(rel));
         rebuild_index();
     }
