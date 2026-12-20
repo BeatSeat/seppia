@@ -586,19 +586,24 @@ void SuffixSlotPool::propose_slots(std::span<const ProposeSlot> reqs, std::span<
             r.max_draft_tokens <= 0 || slot_stride_tokens <= 0) {
             continue;
         }
-        const int cap = std::min({r.max_draft_tokens, slot_stride_tokens, k_suffix_max_tokens});
+        const int cap =
+            std::min({r.max_draft_tokens, slot_stride_tokens, k_suffix_wide_max_tokens});
+        const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
+        if (base + static_cast<std::size_t>(cap) > out_tokens.size()) continue;
         const SuffixIndex& idx = slots_[static_cast<std::size_t>(r.slot_id)];
-        const SuffixMatch m = idx.lookup(cap);
+        const SuffixWideMatch m =
+            idx.lookup_wide(out_tokens.subspan(base, static_cast<std::size_t>(cap)));
         const int min_ml = m.from_corpus ? 5 : 3;
         if (m.count <= 0 || m.match_len < min_ml) continue;
         const int w_ml = m.from_corpus ? 7 : 5;
-        const int width_cap = m.match_len >= w_ml ? cap : std::min(cap, 3);
+        const int wide_ml = m.from_corpus ? 10 : 8;
+        const int width_cap = (m.match_len >= wide_ml)
+                                  ? cap
+                                  : (m.match_len >= w_ml ? std::min(cap, k_suffix_max_tokens)
+                                                         : std::min(cap, 3));
         const int take = std::min(m.count, width_cap);
-        const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
-        if (base + static_cast<std::size_t>(take) > out_tokens.size()) continue;
-        const float conf = m.match_len >= w_ml ? 0.9f : 0.7f;
+        const float conf = m.match_len >= wide_ml ? 0.94f : (m.match_len >= w_ml ? 0.9f : 0.7f);
         for (int k = 0; k < take; ++k) {
-            out_tokens[base + static_cast<std::size_t>(k)] = m.tokens[k];
             if (base + static_cast<std::size_t>(k) < out_confs.size()) {
                 out_confs[base + static_cast<std::size_t>(k)] = conf;
             }

@@ -1195,7 +1195,7 @@ void Loop::step_batched_decode() {
         std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
     const bool allow_spec = cfg_.use_multi_slot_spec && drafter_ != nullptr &&
                             drafter_max_tokens > 0 && eff_verify_cap > active_decode_count;
-    constexpr int k_batch_suffix_burst_tokens = 12;
+    constexpr int k_batch_suffix_burst_tokens = 32;
     const int suffix_max_tokens =
         (max_suffix_slots > 0 && eff_verify_cap > active_decode_count)
             ? std::max(drafter_max_tokens,

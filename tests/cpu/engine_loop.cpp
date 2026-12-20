@@ -1722,14 +1722,21 @@ void test_packed_burst_prefill_scheduling() {
         gate_cv.notify_all();
         for (auto& w : workers) w.join();
 
-        SEPPIA_TEST_EQ(runtime.prefill_batch_calls, 1);
-        SEPPIA_TEST_EQ(runtime.prefill_calls, 1);
-        SEPPIA_TEST_EQ(runtime.recorded_batches.size(), std::size_t{1});
+        // Batch 1 packs both prefills (90 + 38); Batch 2 piggybacks slot 0's decode token onto
+        // slot 1's remaining 52 prefill tokens in a single mixed prefill_batch() forward pass!
+        SEPPIA_TEST_EQ(runtime.prefill_batch_calls, 2);
+        SEPPIA_TEST_EQ(runtime.prefill_calls, 0);
+        SEPPIA_TEST_EQ(runtime.recorded_batches.size(), std::size_t{2});
         SEPPIA_TEST_EQ(runtime.recorded_batches[0].size(), std::size_t{2});
         SEPPIA_TEST_EQ(runtime.recorded_batches[0][0].tokens, 90);
         SEPPIA_TEST_CHECK(runtime.recorded_batches[0][0].wants_logits);
         SEPPIA_TEST_EQ(runtime.recorded_batches[0][1].tokens, 38);
         SEPPIA_TEST_CHECK(!runtime.recorded_batches[0][1].wants_logits);
+        SEPPIA_TEST_EQ(runtime.recorded_batches[1].size(), std::size_t{2});
+        SEPPIA_TEST_EQ(runtime.recorded_batches[1][0].tokens, 52);
+        SEPPIA_TEST_CHECK(runtime.recorded_batches[1][0].wants_logits);
+        SEPPIA_TEST_EQ(runtime.recorded_batches[1][1].tokens, 1);
+        SEPPIA_TEST_CHECK(runtime.recorded_batches[1][1].wants_logits);
         SEPPIA_TEST_CHECK(emitted[0] == expected_tokens(21, 90, 6));
         SEPPIA_TEST_CHECK(emitted[1] == expected_tokens(22, 90, 6));
     }

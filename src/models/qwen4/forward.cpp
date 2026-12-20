@@ -107,13 +107,13 @@ bool hc_uses_norm_down_fp8(const HcWeights& hc, int tokens, int hidden, int hc_l
 bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
     return w.format == weights::DenseFormat::int8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 128 &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 33 &&
            w.rows >= 512 && w.cols >= 512 && (w.cols % 32) == 0 &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
 bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    if (facts.cc_major < 8 || m < 128 || w.rows < 512 || (w.cols % 32) != 0) return false;
+    if (facts.cc_major < 8 || m < 33 || w.rows < 512 || (w.cols % 32) != 0) return false;
     if (can_prefill_native_int8(w, m)) return true;
     return !facts.has_fp8 && w.cols >= 1024 && can_prefill_quant_dense(w, m);
 }

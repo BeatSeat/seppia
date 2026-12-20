@@ -160,8 +160,7 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
     for (int bi = 0; bi < bucket_count; ++bi) {
         if (clamped) break;
         const int active_slot_count = bucket_list[static_cast<std::size_t>(bi)];
-        const int slot_row_cap =
-            (active_slot_count >= 5 && verify_row_cap > 32) ? 32 : verify_row_cap;
+        const int slot_row_cap = verify_row_cap;
         const int block_tokens = batch_block_size(active_slot_count, slot_row_cap, cfg_.block_size);
         bool need_any_tier = false;
         for (int tier = 0; tier < tier_count; ++tier) {

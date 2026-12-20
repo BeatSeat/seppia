@@ -102,7 +102,7 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
         return LinearPath::native_wide;
     }
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
+    if (facts.cc_major >= 8 && step >= 33 && can_w8a8_linear(w)) return LinearPath::w8a8;
     return LinearPath::bf16_dequant;
 }
 

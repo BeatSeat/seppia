@@ -210,7 +210,7 @@ constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept
 
 inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd, int max_tokens,
                               std::span<int32_t> out_tokens, float temperature) noexcept {
-    if (temperature > 0.0f || max_tokens < k_suffix_aimd_min_tokens) return 0;
+    if (max_tokens < k_suffix_aimd_min_tokens) return 0;
     const int base_win = aimd.window_tokens();
     const int fast_win = std::min(max_tokens, std::max(base_win, 32));
     const int probe_cap = static_cast<int>(
@@ -219,6 +219,8 @@ inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd,
     const SuffixWideMatch m =
         suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
     if (!m.is_strong_wide(base_win) || m.count < k_suffix_aimd_min_tokens) return 0;
+    // Allow high-confidence wide suffix bursts during low/moderate temperature agent sampling.
+    if (temperature > 0.0f && (temperature > 0.75f || m.match_len < 10)) return 0;
     const int eff_win =
         (!m.from_corpus && m.match_len >= 8 && m.count >= 32) ? fast_win : base_win;
     const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));
