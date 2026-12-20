@@ -87,6 +87,12 @@ void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_
                     const __nv_bfloat16* value, __nv_bfloat16* gated_out, int tokens, int hc_count,
                     int hidden, cudaStream_t stream);
 
+bool ple_norm_gate_norm_bf16(const __nv_bfloat16* key, const float* norm_key,
+                             const __nv_bfloat16* hc_state, const float* norm_query,
+                             const __nv_bfloat16* value, const float* norm_conv,
+                             __nv_bfloat16* gated_out, __nv_bfloat16* gated_norm_out, int tokens,
+                             int hc_count, int hidden, float eps, cudaStream_t stream);
+
 void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
                                  const float* conv_w, const float* state_in, float* state_out,
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,

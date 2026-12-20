@@ -1532,19 +1532,26 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
     const QuantAct qx_ple = prepare_prefill_act(c, ple_emb, {&lw.ple.key, &lw.ple.value});
     auto key = run_linear_bf16_prepared(c, lw.ple.key, ple_emb, q8_ple, &qx_ple);
     auto val = run_linear_bf16_prepared(c, lw.ple.value, ple_emb, q8_ple, &qx_ple);
-    auto query = c.alloc<__nv_bfloat16>(tokens, hc_dim);
+    const bool can_fuse_ple_ngn = ((hidden & 7) == 0 && (hidden >> 3) <= 256);
+    auto query = can_fuse_ple_ngn ? nn::Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(tokens, hc_dim);
     auto gated = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     auto gated_norm = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     if (c.is_measuring()) return;
 
-    kernels_q4::grouped_rms_norm_bf16(key.data, lw.ple.norm_key, key.data, tokens, hc_count, hidden,
-                                      model_.rms_norm_eps, c.stream);
-    kernels_q4::grouped_rms_norm_bf16(hc_state.data, lw.ple.norm_query, query.data, tokens,
-                                      hc_count, hidden, model_.rms_norm_eps, c.stream);
-    kernels_q4::ple_gate_value(key.data, query.data, val.data, gated.data, tokens, hc_count, hidden,
-                               c.stream);
-    kernels_q4::grouped_rms_norm_bf16(gated.data, lw.ple.norm_conv, gated_norm.data, tokens,
-                                      hc_count, hidden, model_.rms_norm_eps, c.stream);
+    if (!can_fuse_ple_ngn ||
+        !kernels_q4::ple_norm_gate_norm_bf16(
+            key.data, lw.ple.norm_key, hc_state.data, lw.ple.norm_query, val.data,
+            lw.ple.norm_conv, gated.data, gated_norm.data, tokens, hc_count, hidden,
+            model_.rms_norm_eps, c.stream)) {
+        kernels_q4::grouped_rms_norm_bf16(key.data, lw.ple.norm_key, key.data, tokens, hc_count,
+                                          hidden, model_.rms_norm_eps, c.stream);
+        kernels_q4::grouped_rms_norm_bf16(hc_state.data, lw.ple.norm_query, query.data, tokens,
+                                          hc_count, hidden, model_.rms_norm_eps, c.stream);
+        kernels_q4::ple_gate_value(key.data, query.data, val.data, gated.data, tokens, hc_count,
+                                   hidden, c.stream);
+        kernels_q4::grouped_rms_norm_bf16(gated.data, lw.ple.norm_conv, gated_norm.data, tokens,
+                                          hc_count, hidden, model_.rms_norm_eps, c.stream);
+    }
     if (batch_slots != nullptr) {
         kernels_q4::ple_dilated_conv1d_deferred_slots(
             gated_norm.data, gated.data, lw.ple.conv_w, state_->ple_conv,

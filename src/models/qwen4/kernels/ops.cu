@@ -1052,6 +1052,136 @@ split_qkv_kernel(const VecT* __restrict__ src, VecT* __restrict__ dst_q, VecT* _
 }
 
 __global__ void __launch_bounds__(k_threads)
+ple_norm_gate_norm_vec8_kernel(const Bf16x8* __restrict__ key, const float4* __restrict__ norm_key,
+                               const Bf16x8* __restrict__ hc_state,
+                               const float4* __restrict__ norm_query,
+                               const Bf16x8* __restrict__ value,
+                               const float4* __restrict__ norm_conv, Bf16x8* __restrict__ gated_out,
+                               Bf16x8* __restrict__ gated_norm_out, int hc_count, int hidden,
+                               float eps, float inv_sqrt_hidden) {
+    __shared__ float smem[k_threads >> 5];
+    __shared__ float smem2[k_threads >> 5];
+    const int tc = static_cast<int>(blockIdx.x);
+    const int t = tc / hc_count;
+    const int g = tc - t * hc_count;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_vec = hidden >> 3;
+    const std::size_t hc_off = static_cast<std::size_t>(tc) * n_vec + tid;
+    const std::size_t v_off = static_cast<std::size_t>(t) * n_vec + tid;
+
+    float4 wk0{}, wk1{}, wq0{}, wq1{}, wc0{}, wc1{};
+    if (tid < n_vec) {
+        const std::size_t w4_off = (static_cast<std::size_t>(g) * n_vec + tid) * 2;
+        wk0 = seppia::kernels::ld_ro_weight_f32x4(norm_key + w4_off);
+        wk1 = seppia::kernels::ld_ro_weight_f32x4(norm_key + w4_off + 1);
+        wq0 = seppia::kernels::ld_ro_weight_f32x4(norm_query + w4_off);
+        wq1 = seppia::kernels::ld_ro_weight_f32x4(norm_query + w4_off + 1);
+        wc0 = seppia::kernels::ld_ro_weight_f32x4(norm_conv + w4_off);
+        wc1 = seppia::kernels::ld_ro_weight_f32x4(norm_conv + w4_off + 1);
+    }
+
+    seppia::kernels::pdl_wait();
+    Bf16x8 kv{}, qv{}, vv{};
+    float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f, k4 = 0.0f, k5 = 0.0f, k6 = 0.0f, k7 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f, q4 = 0.0f, q5 = 0.0f, q6 = 0.0f, q7 = 0.0f;
+    float ssk = 0.0f;
+    float ssq = 0.0f;
+    if (tid < n_vec) {
+        kv = key[hc_off];
+        qv = hc_state[hc_off];
+        vv = value[v_off];
+        k0 = __low2float(kv.p0);  k1 = __high2float(kv.p0);
+        k2 = __low2float(kv.p1);  k3 = __high2float(kv.p1);
+        k4 = __low2float(kv.p2);  k5 = __high2float(kv.p2);
+        k6 = __low2float(kv.p3);  k7 = __high2float(kv.p3);
+        ssk = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, fmaf(k3, k3,
+              fmaf(k4, k4, fmaf(k5, k5, fmaf(k6, k6, k7 * k7)))))));
+        q0 = __low2float(qv.p0);  q1 = __high2float(qv.p0);
+        q2 = __low2float(qv.p1);  q3 = __high2float(qv.p1);
+        q4 = __low2float(qv.p2);  q5 = __high2float(qv.p2);
+        q6 = __low2float(qv.p3);  q7 = __high2float(qv.p3);
+        ssq = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, fmaf(q3, q3,
+              fmaf(q4, q4, fmaf(q5, q5, fmaf(q6, q6, q7 * q7)))))));
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    ssk = seppia::kernels::warp_reduce_sum(ssk);
+    ssq = seppia::kernels::warp_reduce_sum(ssq);
+    if (lane == 0) {
+        smem[warp] = ssk;
+        smem2[warp] = ssq;
+    }
+    __syncthreads();
+    float tot_k = (tid < (k_threads >> 5)) ? smem[tid] : 0.0f;
+    float tot_q = (tid < (k_threads >> 5)) ? smem2[tid] : 0.0f;
+    if (warp == 0) {
+        tot_k = seppia::kernels::warp_reduce_sum(tot_k);
+        tot_q = seppia::kernels::warp_reduce_sum(tot_q);
+        if (lane == 0) {
+            smem[0] = tot_k;
+            smem2[0] = tot_q;
+        }
+    }
+    __syncthreads();
+    const float inv_rms_k = rsqrtf(smem[0] / static_cast<float>(hidden) + eps);
+    const float inv_rms_q = rsqrtf(smem2[0] / static_cast<float>(hidden) + eps);
+
+    float dot = 0.0f;
+    if (tid < n_vec) {
+        const auto kn0 = __floats2bfloat162_rn(k0 * inv_rms_k * wk0.x, k1 * inv_rms_k * wk0.y);
+        const auto kn1 = __floats2bfloat162_rn(k2 * inv_rms_k * wk0.z, k3 * inv_rms_k * wk0.w);
+        const auto kn2 = __floats2bfloat162_rn(k4 * inv_rms_k * wk1.x, k5 * inv_rms_k * wk1.y);
+        const auto kn3 = __floats2bfloat162_rn(k6 * inv_rms_k * wk1.z, k7 * inv_rms_k * wk1.w);
+        const auto qn0 = __floats2bfloat162_rn(q0 * inv_rms_q * wq0.x, q1 * inv_rms_q * wq0.y);
+        const auto qn1 = __floats2bfloat162_rn(q2 * inv_rms_q * wq0.z, q3 * inv_rms_q * wq0.w);
+        const auto qn2 = __floats2bfloat162_rn(q4 * inv_rms_q * wq1.x, q5 * inv_rms_q * wq1.y);
+        const auto qn3 = __floats2bfloat162_rn(q6 * inv_rms_q * wq1.z, q7 * inv_rms_q * wq1.w);
+        dot = fmaf(__low2float(kn0), __low2float(qn0), dot);
+        dot = fmaf(__high2float(kn0), __high2float(qn0), dot);
+        dot = fmaf(__low2float(kn1), __low2float(qn1), dot);
+        dot = fmaf(__high2float(kn1), __high2float(qn1), dot);
+        dot = fmaf(__low2float(kn2), __low2float(qn2), dot);
+        dot = fmaf(__high2float(kn2), __high2float(qn2), dot);
+        dot = fmaf(__low2float(kn3), __low2float(qn3), dot);
+        dot = fmaf(__high2float(kn3), __high2float(qn3), dot);
+    }
+
+    const float s = block_reduce_sum(dot, smem) * inv_sqrt_hidden;
+    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float sg = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+    const float gate = sigmoid_f32(sg * mag);
+
+    Bf16x8 gv{};
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float ssg = 0.0f;
+    if (tid < n_vec) {
+        gv.p0 = __floats2bfloat162_rn(__low2float(vv.p0) * gate, __high2float(vv.p0) * gate);
+        gv.p1 = __floats2bfloat162_rn(__low2float(vv.p1) * gate, __high2float(vv.p1) * gate);
+        gv.p2 = __floats2bfloat162_rn(__low2float(vv.p2) * gate, __high2float(vv.p2) * gate);
+        gv.p3 = __floats2bfloat162_rn(__low2float(vv.p3) * gate, __high2float(vv.p3) * gate);
+        gated_out[hc_off] = gv;
+        g0 = __low2float(gv.p0);  g1 = __high2float(gv.p0);
+        g2 = __low2float(gv.p1);  g3 = __high2float(gv.p1);
+        g4 = __low2float(gv.p2);  g5 = __high2float(gv.p2);
+        g6 = __low2float(gv.p3);  g7 = __high2float(gv.p3);
+        ssg = fmaf(g0, g0, fmaf(g1, g1, fmaf(g2, g2, fmaf(g3, g3,
+              fmaf(g4, g4, fmaf(g5, g5, fmaf(g6, g6, g7 * g7)))))));
+    }
+
+    const float inv_rms_g = rsqrtf(block_reduce_sum(ssg, smem) / static_cast<float>(hidden) + eps);
+    if (tid < n_vec) {
+        Bf16x8 gnv{};
+        gnv.p0 = __floats2bfloat162_rn(g0 * inv_rms_g * wc0.x, g1 * inv_rms_g * wc0.y);
+        gnv.p1 = __floats2bfloat162_rn(g2 * inv_rms_g * wc0.z, g3 * inv_rms_g * wc0.w);
+        gnv.p2 = __floats2bfloat162_rn(g4 * inv_rms_g * wc1.x, g5 * inv_rms_g * wc1.y);
+        gnv.p3 = __floats2bfloat162_rn(g6 * inv_rms_g * wc1.z, g7 * inv_rms_g * wc1.w);
+        gated_norm_out[hc_off] = gnv;
+    }
+    seppia::kernels::pdl_trigger();
+}
+
+__global__ void __launch_bounds__(k_threads)
 ple_gate_value_kernel(const __nv_bfloat16* __restrict__ key_normed,
                       const __nv_bfloat16* __restrict__ query_normed,
                       const __nv_bfloat16* __restrict__ value,
@@ -1925,6 +2055,31 @@ void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_
     CUDA_CHECK(seppia::kernels::pdl_launch(ple_gate_value_kernel, dim3(grid), dim3(k_threads), 0,
                                            stream, use_pdl, key_normed, query_normed, value,
                                            gated_out, hc_count, hidden, inv_sqrt_h));
+}
+
+bool ple_norm_gate_norm_bf16(const __nv_bfloat16* key, const float* norm_key,
+                             const __nv_bfloat16* hc_state, const float* norm_query,
+                             const __nv_bfloat16* value, const float* norm_conv,
+                             __nv_bfloat16* gated_out, __nv_bfloat16* gated_norm_out, int tokens,
+                             int hc_count, int hidden, float eps, cudaStream_t stream) {
+    if (tokens <= 0) return true;
+    if ((hidden & 7) != 0 || (hidden >> 3) > k_threads ||
+        !is_aligned_16(key) || !is_aligned_16(norm_key) || !is_aligned_16(hc_state) ||
+        !is_aligned_16(norm_query) || !is_aligned_16(value) || !is_aligned_16(norm_conv) ||
+        !is_aligned_16(gated_out) || !is_aligned_16(gated_norm_out)) {
+        return false;
+    }
+    const unsigned grid = static_cast<unsigned>(tokens * hc_count);
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(hidden));
+    const bool use_pdl = (tokens <= 64) && pdl_device_enabled();
+    CUDA_CHECK(seppia::kernels::pdl_launch(
+        ple_norm_gate_norm_vec8_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl,
+        reinterpret_cast<const Bf16x8*>(key), reinterpret_cast<const float4*>(norm_key),
+        reinterpret_cast<const Bf16x8*>(hc_state), reinterpret_cast<const float4*>(norm_query),
+        reinterpret_cast<const Bf16x8*>(value), reinterpret_cast<const float4*>(norm_conv),
+        reinterpret_cast<Bf16x8*>(gated_out), reinterpret_cast<Bf16x8*>(gated_norm_out), hc_count,
+        hidden, eps, inv_sqrt_h));
+    return true;
 }
 
 void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
