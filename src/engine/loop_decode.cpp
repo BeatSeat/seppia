@@ -1445,7 +1445,7 @@ void Loop::step_batched_decode() {
                 ? (proposals.confidences.data() +
                    static_cast<std::size_t>(decode_index * stride_tokens))
                 : nullptr;
-        if (step_probs_ptr != nullptr && dev_drafts.slot_src_idx[didx] < 0) {
+        if (step_probs_ptr != nullptr) {
             const int copy_n = std::min(draft_count, 16);
             std::copy_n(step_probs_ptr, copy_n, batch_step_confs_[didx].data());
             batch_step_conf_counts_[didx] = copy_n;
