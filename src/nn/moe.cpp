@@ -14,7 +14,19 @@ namespace seppia::nn {
 namespace {
 
 constexpr int k_prefill_stage_slots = 32;
-constexpr int k_w4a4_min_tokens = 32;
+constexpr int k_w4a4_min_tokens = 64;
+
+int block_mma_min_tokens(weights::ExpertFormat fmt, const kernels::moe::LaunchPolicy& policy,
+                         const kernels::moe::Shape& shape) noexcept {
+    if (fmt == weights::ExpertFormat::nvfp4 && kernels::moe::uses_nvfp4_block_mma(policy, shape)) {
+        constexpr int k_min_routes_per_expert = 8;
+        return shape.experts * k_min_routes_per_expert / shape.top_k;
+    }
+    if (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4) {
+        return k_w4a4_min_tokens;
+    }
+    return kernels::moe::k_max_decode_m + 1;
+}
 
 struct StageBinding {
     weights::Expert experts{};
@@ -73,17 +85,17 @@ enum class PrefillGemmKind : std::uint8_t { nvfp4, mxfp4_120a, mxfp8_120a, fp8, 
 PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
                                   bool is_gate_up, int tokens,
                                   const kernels::moe::LaunchPolicy& policy,
-                                  const kernels::moe::Shape& shape, bool force_bf16) noexcept {
+                                  const kernels::moe::Shape& shape, int mma_min_tokens,
+                                  bool force_bf16) noexcept {
     if (force_bf16) return PrefillGemmKind::bf16;
     if (kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::nvfp4 : PrefillGemmKind::bf16;
+        return tokens >= mma_min_tokens ? PrefillGemmKind::nvfp4 : PrefillGemmKind::bf16;
     }
     if (kernels::moe::wgemm_mxfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::mxfp4_120a : PrefillGemmKind::bf16;
+        return tokens >= mma_min_tokens ? PrefillGemmKind::mxfp4_120a : PrefillGemmKind::bf16;
     }
     if (kernels::moe::wgemm_mxfp8_120a_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens > kernels::moe::k_max_decode_m ? PrefillGemmKind::mxfp8_120a
-                                                     : PrefillGemmKind::bf16;
+        return tokens >= mma_min_tokens ? PrefillGemmKind::mxfp8_120a : PrefillGemmKind::bf16;
     }
     if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::fp8;
@@ -111,12 +123,9 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
                        bool force_bf16 = false, const float2* delta_gu = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
-    const PrefillGemmKind kind =
-        pick_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
-    const int mma_min_tokens =
-        (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4)
-            ? k_w4a4_min_tokens
-            : (kernels::moe::k_max_decode_m + 1);
+    const int mma_min_tokens = block_mma_min_tokens(fmt, policy, shape);
+    const PrefillGemmKind kind = pick_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape,
+                                                   mma_min_tokens, force_bf16);
     if (!c.is_measuring() && is_block_scaled_moe_fmt(fmt) && tokens >= mma_min_tokens) {
         const bool hit_120a = (kind == PrefillGemmKind::nvfp4 ||
                                kind == PrefillGemmKind::mxfp4_120a ||
@@ -374,8 +383,12 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     const bool use_cache = (cache != nullptr && cache->active());
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
+    const bool short_nvfp4 = tokens <= kernels::moe::k_max_decode_m &&
+                             kernels::moe::uses_nvfp4_block_mma(pol, shape) &&
+                             experts.gate_up == weights::GateUpLayout::interleaved;
     const bool use_nvfp4_bf16tc =
-        !use_cache && !has_lora_up && !has_lora_down &&
+        !use_cache && !has_lora_up && !has_lora_down && !short_nvfp4 &&
         tokens <= kernels::moe::k_nvfp4_max_decode_m &&
         kernels::moe::supports_nvfp4_bf16tc_decode(experts, tokens, shape);
     if (use_nvfp4_bf16tc) {
@@ -401,7 +414,6 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             logits = logits_buf.data;
         }
 
-        const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
         kernels::moe::Workspace mws = ws;
         kernels::moe::WorkspaceBytes wb{};
         wb.scratch_bytes = kernels::moe::nvfp4_down_slots_scratch_bytes(tokens, shape);
@@ -513,7 +525,6 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             }
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
-        const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
         {
             auto up_lora_scope = c.scope();
             Tensor<float2> delta_gu{};

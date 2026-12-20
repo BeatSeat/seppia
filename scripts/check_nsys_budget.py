@@ -34,11 +34,16 @@ _CAT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("hc_norm", ("seppia::kernels::norm::",), ("hc_post_combine", "hc_pre_mix", "hc_silu_", "broadcast_hc_", "grouped_rms_norm", "row_norm", "rms_norm", "layer_norm", "ple_dilated_conv", "ple_gate_value", "ple_uva_gather", "compact_rows_", "compact_batch_rows_", "bf16_to_f32")),
     ("dense", ("seppia::kernels::dense::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "w8a8_gemm", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2")),
 )
-_DECODE_START = ("moe_up", "moe_down", "conv1d_recurrent", "gqa_decode")
+_DECODE_START = ("moe_up", "moe_down", "nvfp4_residual_kernel", "conv1d_recurrent", "gqa_decode")
+_RESIDUAL_MOE = re.compile(r"(?:moe_nvfp4_residual_kernel<|pack_nvfp4_residual_kernel<[^,>]+,)\s*(?:\(bool\))?(true|false|0|1)\s*[,>]")
 
 
 def classify_kernel(short_name: str, demangled_name: str = "") -> str:
     s, d = short_name or "", demangled_name or ""
+    if "nvfp4_residual_kernel" in s or "nvfp4_residual_kernel" in d:
+        match = _RESIDUAL_MOE.search(d) or _RESIDUAL_MOE.search(s)
+        if match:
+            return "moe_up" if match[1] in ("true", "1") else "moe_down"
     for cat, dem_keys, short_keys in _CAT_RULES:
         if any(k in d for k in dem_keys) or any(k in s for k in short_keys):
             return cat
@@ -51,6 +56,11 @@ def _has_table(con: sqlite3.Connection, name: str) -> bool:
 
 def _cols(con: sqlite3.Connection, name: str) -> set[str]:
     return {r[1] for r in con.execute(f"PRAGMA table_info({name})")}
+
+
+def _graph_expr(kcols: set[str]) -> str:
+    ids = [f"NULLIF(k.{key}, 0)" for key in ("graphId", "graphNodeId") if key in kcols]
+    return f"COALESCE({', '.join(ids)}, 0)" if ids else "0"
 
 
 def detect_window(con: sqlite3.Connection, warmup_gap_ms: float, start_s: float | None, end_s: float | None, middle_pct: float, include_init_prefill: bool) -> dict[str, Any]:
@@ -81,7 +91,7 @@ def detect_window(con: sqlite3.Connection, warmup_gap_ms: float, start_s: float 
         w0 = auto_s
         if not include_init_prefill:
             kcols = _cols(con, "CUPTI_ACTIVITY_KIND_KERNEL")
-            preds = (["(k.graphId IS NOT NULL AND k.graphId != 0)"] if "graphId" in kcols else []) + (
+            preds = [f"{_graph_expr(kcols)} != 0"] + (
                 [f"s.value LIKE '%{sub}%'" for sub in _DECODE_START] if "shortName" in kcols else []
             )
             if preds:
@@ -133,7 +143,7 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
         w0, w1 = win["window_start_ns"], win["window_end_ns"]
         kcols = _cols(con, "CUPTI_ACTIVITY_KIND_KERNEL")
         s_expr, d_expr = ("ss.value" if "shortName" in kcols else "''"), ("sd.value" if "demangledName" in kcols else "''")
-        g_expr = "COALESCE(k.graphId, 0)" if "graphId" in kcols else "0"
+        g_expr = _graph_expr(kcols)
         joins = ("LEFT JOIN StringIds ss ON k.shortName=ss.id " if "shortName" in kcols else "") + ("LEFT JOIN StringIds sd ON k.demangledName=sd.id" if "demangledName" in kcols else "")
         krows = con.execute(f"SELECT k.start, k.end, {s_expr}, {d_expr}, {g_expr} FROM CUPTI_ACTIVITY_KIND_KERNEL k {joins} WHERE k.start>=? AND k.end<=? ORDER BY k.start", (w0, w1)).fetchall()
 
@@ -158,11 +168,12 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
             is_g = bool(gid)
             graph_k += int(is_g)
             eager_k += int(not is_g)
-            moe_up_cnt += int("moe_up" in sn)
             cat = classify_kernel(sn, dn)
+            moe_up_cnt += int("moe_up" in sn or (cat == "moe_up" and "moe_nvfp4_residual_kernel" in sn))
             cat_ms[cat] += dur_ms
             cat_cnt[cat] += 1
-            kr = kagg.setdefault(sn, {"name": sn, "category": cat, "count": 0, "graph_count": 0, "eager_count": 0, "total_ms": 0.0})
+            key = f"{sn} ({cat})" if "nvfp4_residual_kernel" in sn else sn
+            kr = kagg.setdefault(key, {"name": key, "category": cat, "count": 0, "graph_count": 0, "eager_count": 0, "total_ms": 0.0})
             kr["count"] += 1
             kr["graph_count"] += int(is_g)
             kr["eager_count"] += int(not is_g)

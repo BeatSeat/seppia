@@ -2252,6 +2252,7 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
     runtime.on_prefill_batch = [&](std::span<const models::PrefillRequest> reqs,
                                    std::span<models::PrefillResult>) {
         for (const auto& req : reqs) {
+            if (req.is_decode) continue;
             if (req.start_pos == 0) ++zero_start_prefills;
             else ++incremental_close_prefills;
         }

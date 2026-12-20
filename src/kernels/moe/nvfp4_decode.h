@@ -34,6 +34,10 @@ constexpr std::size_t nvfp4_bf16tc_scratch_bytes(int max_m, const Shape& shape =
     return nvfp4_down_slots_scratch_bytes(m, shape) + act_bytes;
 }
 
+constexpr bool uses_nvfp4_block_mma(const LaunchPolicy& policy, const Shape& shape) noexcept {
+    return policy.block_scaled_mma && shape.tile_spec() == TileSpec::h2048_i512_e256;
+}
+
 bool supports_nvfp4_bf16tc_decode(const Expert& expert, int m, const Shape& shape) noexcept;
 
 void up_nvfp4_bf16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,

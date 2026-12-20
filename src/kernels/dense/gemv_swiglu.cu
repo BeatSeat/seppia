@@ -27,7 +27,7 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
     const int lr = warp / k_wpr2;
     const int sub = warp - lr * k_wpr2;
     const int is_up = (sub >= WarpsPerRow) ? 1 : 0;
-    const int sk = is_up ? (sub - WarpsPerRow) : sub;
+    const int sk = warp & (WarpsPerRow - 1);
     const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
     const bool valid = row < w_gate.rows;
     const int cols = w_gate.cols;
@@ -690,7 +690,8 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
             });
             return false;
         }
-        if (m > k_max_decode_m) {
+        if (m > k_max_decode_m ||
+            (facts.has_block_scaled_mma && w_gate.format == weights::DenseFormat::int8)) {
             const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16),
                             static_cast<unsigned>((m + 7) / 8));
             dispatch_native_mma(w_gate.format, use_l2, [&](auto fc, auto ec) {

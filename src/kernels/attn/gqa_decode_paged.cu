@@ -33,7 +33,7 @@ inline int64_t resolve_aux_stride(int kv_heads, int head_dim, int64_t s) noexcep
 __device__ __forceinline__ int safe_bt_page(const int32_t* __restrict__ bt, int max_pages,
                                             int lp) {
     if (lp < 0 || lp >= max_pages) return 0;
-    const int p = __ldg(bt + lp);
+    const int p = pdl_load_gpu_relaxed_i32(bt + lp);
     return p >= 0 ? p : 0;
 }
 

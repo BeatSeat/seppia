@@ -615,7 +615,8 @@ template <int Warps>
 void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, int m, int split_k,
                                    float* out_f32, uint16_t* out_bf16, bool use_pdl, bool use_l2,
                                    Stream stream) {
-    const Q8ScratchDev scratch = q8_scratch_for_current_device(stream);
+    const Q8ScratchDev scratch =
+        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
@@ -670,7 +671,9 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         k != 3072 && !bf16_row_wide) {
         const int row_tiles = (w.rows + 15) / 16;
         const int target_sms = (facts.sms > 0) ? facts.sms : 128;
-        if (row_tiles < target_sms) {
+        const bool match_wide = facts.has_block_scaled_mma && w.format == weights::DenseFormat::int8 &&
+                                supports_native_wide_gemv(w, k_max_decode_m + 1);
+        if (row_tiles < target_sms || match_wide) {
             const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
             const bool use_l2 =
                 (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
@@ -692,7 +695,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                                                      use_l2, stream);
                     return;
                 }
-                if (sk4 > 1) {
+                if (sk4 > 1 || (match_wide && sk4 == 1)) {
                     launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
                                                      use_l2, stream);
                     return;

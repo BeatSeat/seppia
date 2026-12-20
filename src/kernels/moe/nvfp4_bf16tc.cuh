@@ -471,6 +471,11 @@ void launch_nvfp4_build_worklist(const int32_t* idx, int m, int top_k, Nvfp4Work
                                  bool enable_pdl, cudaStream_t stream);
 
 #ifdef SEPPIA_HAS_SM120A
+void up_down_nvfp4_120a(const uint16_t* x, int m, const int32_t* idx, const float* wts,
+                        const Expert& expert, Nvfp4Worklist* wl, float* slots, uint16_t* act,
+                        const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream,
+                        const float2* delta_gu);
+
 void up_nvfp4_bf16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                           uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchPolicy& policy,
                           const Shape& shape, cudaStream_t stream, const float2* delta_gu);

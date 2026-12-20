@@ -250,6 +250,13 @@ const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* i
                           k_workspace_align_bytes);
     auto* act_bf16 = reinterpret_cast<uint16_t*>(base + off);
 
+#ifdef SEPPIA_HAS_SM120A
+    if (uses_nvfp4_block_mma(policy, shape)) {
+        detail::up_down_nvfp4_120a(x_bf16, m, idx, wts, expert, wl, slots_f32, act_bf16, policy,
+                                    shape, stream, delta_gu);
+        return slots_f32;
+    }
+#endif
     const bool need_wl = (m > k_max_decode_m || shape.top_k > 8);
     if (need_wl) {
         detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl, policy.pdl, stream);

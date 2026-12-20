@@ -127,6 +127,37 @@ def test_clean_pass_with_warmup_and_initial_prefill_trimmed() -> None:
         assert rep["idle_gaps_over_threshold"] >= 4
 
 
+def test_residual_moe_and_graph_node_ids() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_node_") as td:
+        pack = "pack_nvfp4_residual_kernel"
+        mma = "moe_nvfp4_residual_kernel"
+        names = [(pack, "(int)2048, (bool)1"), (mma, "(bool)1, (int)2048, (int)1024"),
+                 (pack, "512, false"), (mma, "false, 512, 2048")]
+        kernels = [(0, 500, "Kernel2", "cutlass::Kernel2", 0), (500, 1000, "norm", "norm", 42)]
+        for j, (sn, args) in enumerate(names, 1):
+            kernels.append((j * 1000, (j + 1) * 1000, sn, f"void seppia::{sn}<{args}>()", 42 + j))
+        db = _make_nsys_db(Path(td) / "native.sqlite", kernels, [(500, 700, "cudaGraphLaunch_v10000")])
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL RENAME COLUMN graphId TO graphNodeId")
+            con.commit()
+            for dual in (False, True):
+                if dual:
+                    con.execute("ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN graphId INTEGER DEFAULT 0")
+                    con.commit()
+                rep = cnb.analyze_sqlite(db, layers=1)
+                assert rep["passed"] and rep["rounds"] == 1 and rep["moe_up_launches"] == 1
+                assert rep["graph_kernels"] == 5 and rep["eager_kernels"] == 0
+                for category in ("moe_up", "moe_down"):
+                    assert rep["categories"][category]["count"] == 2
+                    assert sum(t["category"] == category for t in rep["top_kernels"]) == 2
+        finally:
+            con.close()
+        assert cnb.classify_kernel(mma, f"{mma}<true, 2048, 1024>") == "moe_up"
+        assert cnb.classify_kernel(mma, f"{mma}<(bool)0, (int)512, (int)2048>") == "moe_down"
+        assert cnb.classify_kernel(mma) == "other"
+
+
 def test_forbidden_fallback_kernels() -> None:
     with tempfile.TemporaryDirectory(prefix="nsys_forbid_") as td:
         db = _build_clean_trace(
@@ -242,11 +273,12 @@ def test_middle_pct_and_error_handling() -> None:
 
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
+    test_residual_moe_and_graph_node_ids()
     test_forbidden_fallback_kernels()
     test_live_graph_inst_device_sync_and_eager_storm()
     test_baseline_save_and_regression_diff()
     test_middle_pct_and_error_handling()
-    print("PASS test_check_nsys_budget (5/5)")
+    print("PASS test_check_nsys_budget (6/6)")
     return 0
 
 

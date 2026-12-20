@@ -2101,7 +2101,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
-    const bool fused_nvfp4_combine = fused_nvfp4 && tokens <= kernels::dense::k_max_decode_m;
+    const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+    const bool fused_nvfp4_combine = fused_nvfp4 && tokens <= kernels::dense::k_max_decode_m &&
+                                      !kernels::moe::uses_nvfp4_block_mma(mpol, shape);
     const bool shared_pair_mx = kernels::dense::supports_mx_mma_pair(
         lw.moe.shared_gate, lw.moe.shared_up, tokens, cfg_.facts, cfg_.profile.precision.paths);
     const bool shared_pair_fp8 =
@@ -2238,7 +2240,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
-        const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
         const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                           state_->moe_counters, state_->moe_counter_bytes};
         const bool fused_nvfp4_hc_write =

@@ -1167,6 +1167,76 @@ struct BenchPool {
     }
 };
 
+void test_verify_widths(const GpuContext& ctx) {
+    Rng rng(20261221);
+    SEPPIA_TEST_CHECK(test_gemv_swiglu_bf16_prepared(ctx, rng, 2, 128, 2048,
+                                                    weights::DenseFormat::q4_1));
+    if (!ctx.facts.has_block_scaled_mma) return;
+    constexpr int k_cols = 2048;
+    constexpr int k_batch = 20;
+    constexpr int k_inter = 512;
+    constexpr auto fmt = weights::DenseFormat::int8;
+    const auto s = ctx.stream.get();
+    DeviceArray<uint16_t> x(to_bf16(randn_bf16(rng, sz(k_batch, k_cols), 0.25)));
+    auto compare = [&](int rows, auto&& run) {
+        DeviceArray<uint16_t> batch(sz(k_batch, rows));
+        run(k_batch, batch.get());
+        ctx.sync();
+        const auto reference = batch.download();
+        for (int m : {3, 5, 8}) {
+            DeviceArray<uint16_t> solo(sz(m, rows));
+            run(m, solo.get());
+            ctx.sync();
+            const auto got = solo.download();
+            SEPPIA_TEST_CHECK(std::equal(got.begin(), got.end(), reference.begin()));
+        }
+    };
+    for (int rows : {9216, 12352}) {
+        const auto w = make_dense(rng, rows, k_cols, fmt, 0.04);
+        compare(rows, [&](int m, uint16_t* y) {
+            if (m > dense::k_max_decode_m) {
+                dense::gemv_bf16_wide(x.get(), m, k_cols, w.desc(), y, ctx.facts, ctx.paths, s);
+            } else {
+                dense::gemv_bf16(x.get(), m, k_cols, w.desc(), y, ctx.facts, ctx.paths, s);
+            }
+        });
+    }
+    const auto gate = make_dense(rng, k_inter, k_cols, fmt, 0.04);
+    const auto up = make_dense(rng, k_inter, k_cols, fmt, 0.04);
+    compare(k_inter, [&](int m, uint16_t* y) {
+        dense::gemv_swiglu_bf16_prepared(x.get(), m, k_cols, gate.desc(), up.desc(), y,
+                                         ctx.facts, ctx.paths, s);
+    });
+    std::puts("PASS INT8 bit identity M=3,5,8 vs 20, projections and SwiGLU");
+}
+
+void run_native_mix_bench(const GpuContext& ctx, bool time_kernels) {
+    constexpr int k_groups = 4;
+    constexpr int k_hidden = 2048;
+    constexpr int k_cols = 256;
+    constexpr int k_rows = k_groups * k_hidden;
+    auto stream = ctx.stream.get();
+    const auto cold = std::max<std::size_t>(64ull << 20, 2 * ctx.facts.l2_bytes);
+    BenchPool pool(sz(k_rows, k_cols), sz(k_rows) * sizeof(float), cold);
+    DeviceArray<uint16_t> x(sz(32, k_cols)), xn(sz(32, k_rows)), out(sz(32, k_hidden));
+    x.poison(0x3c, stream);
+    xn.poison(0x3c, stream);
+    const dense::GatedMixSpec spec{k_groups, k_hidden, 1, 0, false, nullptr, 0, 0};
+    Rng rng(20261220);
+    for (int m : {1, 2, 3, 5, 8, 16, 20, 32}) {
+        constexpr auto fmt = weights::DenseFormat::int8;
+        SEPPIA_TEST_CHECK(test_gemv_gated_mix(ctx, rng, m, k_groups, k_hidden, k_cols, fmt, true,
+                                               false, false));
+        if (!time_kernels) continue;
+        const auto run = [&](int i) {
+            dense::gemv_gated_mix(x.get(), xn.get(), m, k_cols, pool.desc(i, k_rows, k_cols, fmt),
+                                  spec, false, out.get(), ctx.facts, ctx.paths, stream);
+        };
+        const double us = graph_avg_us(stream, 4 * pool.slots, run);
+        std::printf("INT8 gated_mix M=%d %.3f us\n", m, us);
+    }
+}
+
 void run_dense_bench(const GpuContext& ctx, bool s8tc) {
     using F = weights::DenseFormat;
     using L = weights::DenseLayout;
@@ -2389,6 +2459,11 @@ int main() {
     return seppia::test::run("kernels_dense_gemv", [] {
         using F = weights::DenseFormat;
         GpuContext ctx;
+        if (env_enabled("SEPPIA_NATIVE_MIX_BENCH") || env_enabled("SEPPIA_NATIVE_MIX_ONLY")) {
+            run_native_mix_bench(ctx, env_enabled("SEPPIA_NATIVE_MIX_BENCH"));
+            if (env_enabled("SEPPIA_NATIVE_MIX_ONLY")) test_verify_widths(ctx);
+            return;
+        }
         if (env_enabled("SEPPIA_GEMV_BENCH")) { run_dense_bench(ctx, false); return; }
         if (env_enabled("SEPPIA_S8TC_BENCH")) { run_dense_bench(ctx, true); return; }
         if (env_enabled("SEPPIA_DENSE_ROOFLINE_MATRIX")) { run_bf16_roofline_matrix(ctx); return; }
@@ -2627,6 +2702,7 @@ int main() {
         }
         ok &= test_bf16_splitk_and_wide(ctx, batch32_rng);
         ok &= test_solo_m8_vs_batch_m20_bit_identity(ctx, batch32_rng);
+        test_verify_widths(ctx);
 
         {
             const int hc_groups = 4;
