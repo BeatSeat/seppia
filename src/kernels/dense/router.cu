@@ -503,30 +503,30 @@ void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16*
                                    uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx,
                                    float* wts, int active_m, int sms, bool use_pdl, Stream stream) {
     if constexpr (MBlocks == 1) {
-        if (active_m <= k_max_decode_m) {
+        if (cnt_rt != nullptr && cnt_bytes >= sizeof(uint32_t)) {
+            if (active_m <= k_max_decode_m) {
+                if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
+                    launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict, false>,
+                                 dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                 ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
+                } else {
+                    launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict, false>,
+                                 dim3(64u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                 ws_logits, cnt_rt, idx, wts, active_m, 0u);
+                }
+                return;
+            }
             if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
-                launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict, false>,
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict, true>,
                              dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
                              ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
             } else {
-                launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict, false>,
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict, true>,
                              dim3(64u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
                              ws_logits, cnt_rt, idx, wts, active_m, 0u);
             }
             return;
         }
-    }
-    if (cnt_rt != nullptr && cnt_bytes >= sizeof(uint32_t)) {
-        if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
-            launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, true, Evict, true>,
-                         dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                         ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
-        } else {
-            launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, true, Evict, true>,
-                         dim3(64u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                         ws_logits, cnt_rt, idx, wts, active_m, 0u);
-        }
-        return;
     }
     if (sms > 128) {
         launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, false, Evict, true>, dim3(128u),

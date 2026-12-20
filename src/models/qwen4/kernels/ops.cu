@@ -618,6 +618,15 @@ hc_post_combine_vec8_fused4_kernel(Bf16x8* __restrict__ hc_state,
     const int n_vec = hidden >> 3;
     const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
 
+    float4 w0_c0{}, w1_c0{};
+    if constexpr (WithNorm) {
+        if (tid < n_vec) {
+            const std::size_t w4_off = static_cast<std::size_t>(tid) * 2;
+            w0_c0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
+            w1_c0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
+        }
+    }
+
     seppia::kernels::pdl_wait();
 
     float sh_g = 0.0f;
@@ -763,8 +772,10 @@ hc_post_combine_vec8_fused4_kernel(Bf16x8* __restrict__ hc_state,
                                     (smem[c][4] + smem[c][5]) + (smem[c][6] + smem[c][7]);
                 const float inv_rms = rsqrtf(sum_c / static_cast<float>(hidden) + eps);
                 const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
-                const float4 w0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
-                const float4 w1 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
+                const float4 w0 =
+                    (c == 0) ? w0_c0 : seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
+                const float4 w1 =
+                    (c == 0) ? w1_c0 : seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
                 const Bf16x8 hn = h_new_arr[c];
                 Bf16x8 normed{};
                 normed.p0 = __floats2bfloat162_rn(__low2float(hn.p0) * inv_rms * w0.x,
@@ -912,7 +923,7 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
         };
         if (hc_count == 4) {
             if constexpr (FromSlots) {
-                if (tokens >= 8) {
+                if (tokens >= 24) {
                     launch_vec8_fused4(std::false_type{});
                     return emit_q8;
                 }
