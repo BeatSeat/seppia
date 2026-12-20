@@ -488,9 +488,11 @@ RestoreCostDecision evaluate_parked_restore(const RestoreCostInput& in) noexcept
     const std::size_t transfer_bytes =
         vram::sat_add(in.slot_state_bytes, vram::mul_div_floor(pages, in.kv_page_bytes, 1));
     const double bw_gb_s =
-        (in.restore_gb_s > 0.1) ? in.restore_gb_s : (in.is_disk ? 2.5 : 12.0);
+        (in.restore_gb_s > 0.1) ? std::clamp(in.restore_gb_s, 0.25, 64.0)
+                                : (in.is_disk ? 2.5 : 12.0);
     const double fixed_s = in.is_disk ? 0.005 : 0.002;
-    const double prefill_tok_s = (in.prefill_tok_s > 100.0) ? in.prefill_tok_s : 10000.0;
+    const double prefill_tok_s =
+        (in.prefill_tok_s > 100.0) ? std::clamp(in.prefill_tok_s, 500.0, 200000.0) : 10000.0;
 
     out.comm_s = fixed_s + static_cast<double>(transfer_bytes) / (bw_gb_s * 1e9);
     out.recompute_s = static_cast<double>(delta_tokens) / prefill_tok_s;
