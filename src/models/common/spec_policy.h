@@ -12,7 +12,7 @@
 namespace seppia::draft {
 
 inline constexpr int k_spec_min_draft_tokens = 2;
-inline constexpr int k_batch_max_verify_rows = 48;
+inline constexpr int k_batch_max_verify_rows = 64;
 inline constexpr int k_offloaded_max_verify_rows = 32;
 
 constexpr int offloaded_slot_block_size(int active_slots) noexcept {
@@ -48,6 +48,7 @@ struct SlotDraftCandidate {
     bool has_neural = false;
     bool has_suffix = false;
     const float* step_probs = nullptr;
+    float slot_accept_ema = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<SlotDraftCandidate>);
 static_assert(!std::is_polymorphic_v<SlotDraftCandidate>);

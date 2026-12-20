@@ -392,16 +392,49 @@ void Loop::handle_control_cmds() {
 void Loop::try_admit_waiting() {
     for (;;) {
         std::shared_ptr<Request> cand;
+        std::size_t picked_idx = 0;
         {
             std::lock_guard lock(mu_);
             if (waiting_.empty() || stopping_) return;
-            cand = waiting_.front();
+            // SGLang-style LPM (Longest Prefix Match) + aging anti-starvation admission:
+            // prioritize waiting requests with strong VRAM/radix prefix reuse while aging
+            // older requests linearly (+8K equiv tokens per second waited) so cold requests
+            // never starve.
+            if (waiting_.size() == 1 || kv_pool_.config().isolation == tier::CacheIsolation::off) {
+                cand = waiting_.front();
+                picked_idx = 0;
+            } else {
+                const auto t_now = now();
+                double best_score = -1.0;
+                const std::size_t scan_lim = std::min<std::size_t>(waiting_.size(), 16);
+                for (std::size_t i = 0; i < scan_lim; ++i) {
+                    const auto& w = waiting_[i];
+                    if (w->cancel.is_requested()) {
+                        picked_idx = i;
+                        cand = w;
+                        break;
+                    }
+                    const int hit = kv_pool_.peek_prefix_tokens(w->prompt_ids, w->image_digests,
+                                                                w->tenant_ns);
+                    const double wait_s =
+                        std::chrono::duration<double>(t_now - w->submitted_at).count();
+                    const double score =
+                        static_cast<double>(hit) / 1024.0 + std::max(0.0, wait_s) * 8.0 +
+                        (w->is_resumed ? 1000.0 : 0.0);
+                    if (score > best_score) {
+                        best_score = score;
+                        picked_idx = i;
+                        cand = w;
+                    }
+                }
+            }
         }
         if (cand->cancel.is_requested()) {
             {
                 std::lock_guard lock(mu_);
-                if (!waiting_.empty() && waiting_.front() == cand) {
-                    waiting_.pop_front();
+                auto it = std::find(waiting_.begin(), waiting_.end(), cand);
+                if (it != waiting_.end()) {
+                    waiting_.erase(it);
                     waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
                 }
             }
@@ -416,11 +449,13 @@ void Loop::try_admit_waiting() {
         if (!admit_one(cand)) return;
         {
             std::lock_guard lock(mu_);
-            if (!waiting_.empty() && waiting_.front() == cand) {
-                waiting_.pop_front();
+            auto it = std::find(waiting_.begin(), waiting_.end(), cand);
+            if (it != waiting_.end()) {
+                waiting_.erase(it);
                 waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
             }
         }
+        (void)picked_idx;
     }
 }
 

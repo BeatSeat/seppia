@@ -346,7 +346,9 @@ class LiveEngine final : public Engine {
                     if (count > plan_res.fitted_neural_slots) continue;
                     const int eff_cap = draft::effective_verify_row_cap(
                         count, max_verify_rows, bspec.has_offloaded_experts);
-                    const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
+                    const int neural_cap =
+                        (count >= 5 && bspec.has_offloaded_experts) ? std::min(eff_cap, 32)
+                                                                    : eff_cap;
                     if (neural_cap <= count) continue;
                     const std::array<int, 1> one_slot{count};
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);

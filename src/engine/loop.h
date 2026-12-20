@@ -300,6 +300,8 @@ class Loop {
 
     models::BatchSpec batch_spec_{};
     draft::DraftPolicy batch_draft_policy_{};
+    std::array<std::array<float, 16>, models::k_max_active_slots> batch_step_confs_{};
+    std::array<int, models::k_max_active_slots> batch_step_conf_counts_{};
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;

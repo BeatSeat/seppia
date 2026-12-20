@@ -58,6 +58,13 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     BatchWindowPlan out{};
     out.total_rows = active_slots;
 
+    // DeepInfer DSpark / MTPVarlen-style global confidence-scheduled verification:
+    // 1) Compute calibrated per-step survival probability P_surv(slot, k) = prod_{j<=k} p_cal(slot, j)
+    //    blending DraftPolicy's online 9-bin calibration with the slot's empirical acceptance EMA.
+    // 2) Because P_surv(slot, k) is monotonically non-increasing in k for each slot, a pure global
+    //    descending sort guarantees every prefix yields valid contiguous draft lengths per slot—
+    //    with zero forced floor_steps wasted on low-confidence slots.
+    // 3) Sweep all verify buckets (including pure decode = 0 drafts) to maximize E[tokens] / cost_ms.
     std::array<StepCandidate, k_max_window_candidates> candidates{};
     int candidate_count = 0;
     for (int slot_index = 0; slot_index < active_slots; ++slot_index) {
@@ -67,10 +74,17 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
             continue;
         }
         const int limit_tokens = std::min(slot.max_allowed_drafts, slot.proposed_count);
+        const bool has_ema = (slot.slot_accept_ema > 0.0f);
+        const float ema_clamped = std::clamp(slot.slot_accept_ema, 0.10f, 0.96f);
         float joint_prob = 1.0f;
         for (int step_index = 0; step_index < limit_tokens; ++step_index) {
-            joint_prob *= std::clamp(slot.step_probs[step_index], 0.0f, 1.0f);
-            if (joint_prob <= 0.0f) break;
+            const float raw_p = std::clamp(slot.step_probs[step_index], 0.0f, 1.0f);
+            float cal_p = static_cast<float>(policy.chance_rate(raw_p));
+            if (has_ema && slot.has_neural && !slot.has_suffix) {
+                cal_p = std::clamp(0.55f * cal_p + 0.45f * ema_clamped, 0.02f, 0.98f);
+            }
+            joint_prob *= cal_p;
+            if (joint_prob <= 1e-4f) break;
             if (candidate_count < k_max_window_candidates) {
                 candidates[static_cast<std::size_t>(candidate_count++)] = StepCandidate{
                     static_cast<int16_t>(slot_index), static_cast<int16_t>(step_index), joint_prob};
@@ -79,17 +93,8 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     }
     if (candidate_count == 0) return out;
 
-    const int floor_steps =
-        std::min(active_slots == 4 ? 2 : 3,
-                 std::max(1, (row_cap - active_slots) / std::max(1, active_slots)));
     std::sort(candidates.begin(), candidates.begin() + candidate_count,
-              [floor_steps](const StepCandidate& lhs, const StepCandidate& rhs) noexcept {
-                  const bool lhs_floor = (lhs.step_index < floor_steps);
-                  const bool rhs_floor = (rhs.step_index < floor_steps);
-                  if (lhs_floor != rhs_floor) return lhs_floor;
-                  if (lhs_floor && lhs.step_index != rhs.step_index) {
-                      return lhs.step_index < rhs.step_index;
-                  }
+              [](const StepCandidate& lhs, const StepCandidate& rhs) noexcept {
                   if (lhs.joint_prob != rhs.joint_prob) return lhs.joint_prob > rhs.joint_prob;
                   if (lhs.step_index != rhs.step_index) return lhs.step_index < rhs.step_index;
                   return lhs.slot_index < rhs.slot_index;
@@ -108,21 +113,10 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
 
     const int max_needed_bucket =
         std::min(row_cap, models::pick_verify_bucket_rows(active_slots + max_draft_rows));
-    const double avg_exp_drafts =
-        prefix_exp[static_cast<std::size_t>(max_draft_rows)] / static_cast<double>(active_slots);
-    const int floor_bucket =
-        (active_slots >= 5)
-            ? std::min(max_needed_bucket,
-                       models::pick_verify_bucket_rows(
-                           std::min(row_cap, active_slots * (1 + floor_steps))))
-            : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
-                   ? std::min(max_needed_bucket, 20)
-                   : min_bucket_rows);
-    const int min_eval_bucket = std::max(min_bucket_rows, floor_bucket);
     std::array<int, models::k_verify_bucket_rows.size()> eval_buckets{};
     int eval_count = 0;
     for (int bucket_rows : models::k_verify_bucket_rows) {
-        if (bucket_rows < min_eval_bucket || bucket_rows > max_needed_bucket) continue;
+        if (bucket_rows < min_bucket_rows || bucket_rows > max_needed_bucket) continue;
         eval_buckets[static_cast<std::size_t>(eval_count++)] = bucket_rows;
     }
     if (eval_count == 0) return out;

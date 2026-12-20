@@ -139,6 +139,10 @@ class KvPool {
                                std::span<const tier::ImageDigest> images = {},
                                uint64_t tenant_ns = 0);
 
+    int peek_prefix_tokens(std::span<const int32_t> prompt,
+                           std::span<const tier::ImageDigest> images = {},
+                           uint64_t tenant_ns = 0) const;
+
     int32_t admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
                        uint64_t tenant_ns = 0, int32_t preferred_slot_id = -1);
 

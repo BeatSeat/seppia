@@ -514,6 +514,50 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     return KvMatchResult{reused_tokens, best_ckpt_slot, best_tier_id, std::move(path_pages)};
 }
 
+int KvPool::peek_prefix_tokens(std::span<const int32_t> prompt,
+                               std::span<const tier::ImageDigest> images,
+                               uint64_t tenant_ns) const {
+    std::lock_guard lock(mu_);
+    if (cfg_.isolation == tier::CacheIsolation::off || prompt.size() <= 1) return 0;
+    const uint64_t eff_tenant = effective_tenant(tenant_ns);
+    const int32_t max_match_tokens =
+        align_down_tokens(static_cast<int32_t>(prompt.size() - 1), cfg_.min_prefix_align_tokens);
+    if (max_match_tokens <= 0) return 0;
+    const int32_t max_match_pages = max_match_tokens / cfg_.page_tokens;
+
+    int32_t cur = 0;
+    uint64_t cur_hash = 0;
+    int32_t matched_pages = 0;
+    int32_t best_pages = 0;
+    while (matched_pages < max_match_pages) {
+        const int32_t tok_off = matched_pages * cfg_.page_tokens;
+        const int32_t child_id =
+            find_child_at_page_locked(cur, cur_hash, eff_tenant, tok_off, prompt, images);
+        if (child_id == k_invalid_node) break;
+        const RadixNode& child = nodes_[static_cast<std::size_t>(child_id)];
+        const int32_t child_pages = static_cast<int32_t>(child.pages.size());
+        const int32_t edge_matched = match_edge_pages_locked(
+            child, tok_off, std::min(child_pages, max_match_pages - matched_pages), prompt, images);
+        matched_pages += edge_matched;
+        const bool full_edge = (edge_matched == child_pages);
+        if (cfg_.branch_mode == models::BranchMode::any_page) {
+            const int32_t aligned = align_down_pages(matched_pages);
+            if (aligned > best_pages) best_pages = aligned;
+        } else if (full_edge &&
+                   ((matched_pages * cfg_.page_tokens) % cfg_.min_prefix_align_tokens) == 0 &&
+                   (child.checkpoint_slot >= 0 || child.tier_store_id != 0)) {
+            best_pages = matched_pages;
+        }
+        if (!full_edge) break;
+        cur = child_id;
+        cur_hash = child.page_chain_hashes.back();
+    }
+    const auto [tier_pages, tier_id] =
+        match_tier_prefix_locked(prompt, images, eff_tenant, max_match_pages);
+    if (tier_id != 0 && tier_pages > best_pages) best_pages = tier_pages;
+    return best_pages * cfg_.page_tokens;
+}
+
 bool KvPool::has_free_slot_locked() const noexcept { return active_slot_count_ < cfg_.max_slots; }
 
 int32_t KvPool::alloc_slot_id_locked(int32_t preferred_slot_id) const noexcept {

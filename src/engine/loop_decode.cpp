@@ -833,6 +833,13 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             active_req.slot_accept_trials =
                 k_slot_accept_decay * active_req.slot_accept_trials +
                 static_cast<float>(tested_drafts);
+            const int conf_cnt = std::min(batch_step_conf_counts_[didx], proposed_drafts);
+            if (conf_cnt > 0) {
+                batch_draft_policy_.observe_chances(
+                    std::span<const float>(batch_step_confs_[didx].data(),
+                                           static_cast<std::size_t>(conf_cnt)),
+                    accepted_drafts);
+            }
         }
         active_req.req->rng_counter += static_cast<uint64_t>(committed_tokens);
         active_req.kv_synced_tokens =
@@ -1424,20 +1431,29 @@ void Loop::step_batched_decode() {
     }
 
     std::array<draft::SlotDraftCandidate, models::k_max_active_slots> candidates{};
+    batch_step_conf_counts_.fill(0);
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
         const ActiveReq& active_req = *active_[decode_indices[didx]];
         const int draft_count = proposals.counts[didx];
+        const float* step_probs_ptr =
+            (allow_spec && draft_count > 0)
+                ? (proposals.confidences.data() +
+                   static_cast<std::size_t>(decode_index * stride_tokens))
+                : nullptr;
+        if (step_probs_ptr != nullptr) {
+            const int copy_n = std::min(draft_count, 16);
+            std::copy_n(step_probs_ptr, copy_n, batch_step_confs_[didx].data());
+            batch_step_conf_counts_[didx] = copy_n;
+        }
         candidates[didx] = draft::SlotDraftCandidate{
             .slot_id = active_req.slot_id,
             .max_allowed_drafts = max_allowed_drafts[didx],
             .proposed_count = draft_count,
             .has_neural = proposals.has_neural[didx],
             .has_suffix = proposals.has_suffix[didx],
-            .step_probs = (allow_spec && draft_count > 0)
-                              ? (proposals.confidences.data() +
-                                 static_cast<std::size_t>(decode_index * stride_tokens))
-                              : nullptr,
+            .step_probs = step_probs_ptr,
+            .slot_accept_ema = active_req.slot_accept_rate(),
         };
     }
 
