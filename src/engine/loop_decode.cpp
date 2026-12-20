@@ -1445,7 +1445,7 @@ void Loop::step_batched_decode() {
                 ? (proposals.confidences.data() +
                    static_cast<std::size_t>(decode_index * stride_tokens))
                 : nullptr;
-        if (step_probs_ptr != nullptr) {
+        if (step_probs_ptr != nullptr && dev_drafts.slot_src_idx[didx] < 0) {
             const int copy_n = std::min(draft_count, 16);
             std::copy_n(step_probs_ptr, copy_n, batch_step_confs_[didx].data());
             batch_step_conf_counts_[didx] = copy_n;
@@ -1461,7 +1461,7 @@ void Loop::step_batched_decode() {
         };
     }
 
-    const draft::BatchWindowPlan window_plan =
+    draft::BatchWindowPlan window_plan =
         allow_spec ? draft::plan_batch_window(
                          std::span<const draft::SlotDraftCandidate>(
                              candidates.data(), static_cast<std::size_t>(active_decode_count)),
@@ -1507,7 +1507,6 @@ void Loop::step_batched_decode() {
         if (window_plan.use_spec) {
             window_plan.use_spec = false;
             window_plan.verify_bucket_rows = 0;
-            verify_bucket_rows = 0;
             chosen_draft_counts.fill(0);
             draft_tokens_flat.clear();
             dev_drafts = {};
