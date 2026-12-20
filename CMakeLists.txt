@@ -236,6 +236,7 @@ seppia_static_library(seppia_text
   src/text/chat_stream.cpp
   src/text/grammar.cpp
   src/text/jinja.cpp
+  src/text/pretokenize.cpp
   src/text/pyjson.cpp
   src/text/tokenizer.cpp
   src/text/unicode.cpp
@@ -1064,8 +1065,18 @@ if(SEPPIA_BUILD_TESTS)
     grammar_async_spec_tsan
     models_kv_pool
     fastpath_contracts
+    text_tokenizer
+    text_tekken
     PROPERTIES LABELS "cpu;mt"
   )
+
+  add_executable(bench_tokenizer tools/bench_tokenizer.cpp)
+  target_include_directories(bench_tokenizer PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  target_link_libraries(bench_tokenizer PRIVATE seppia_text nlohmann_json::nlohmann_json)
+  seppia_apply_warnings(bench_tokenizer)
 
   if(SEPPIA_ENABLE_CUDA)
     if(NOT WIN32)
