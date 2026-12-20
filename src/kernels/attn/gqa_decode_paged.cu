@@ -1063,41 +1063,24 @@ template <bool IsSeal>
 struct GqaTcSparseMSmem {
     static constexpr int k_ulist_max = 2048;
     static constexpr int k_htbl_size = 4096;
-    static constexpr int k_ulist_off = 0;
-    static constexpr int k_ulist_bytes = k_ulist_max * static_cast<int>(sizeof(uint32_t));
-    static constexpr int k_work_off = k_ulist_off + k_ulist_bytes;
-    static constexpr int k_k_off = k_work_off;
-    static constexpr int k_k_bytes = k_dm_tile * k_gqa_d * 2;
-    static constexpr int k_v_off = IsSeal ? k_k_off : (k_k_off + k_k_bytes);
-    static constexpr int k_tok_off = k_work_off + k_htbl_size * static_cast<int>(sizeof(uint32_t));
-    static constexpr int k_qmask_off = k_tok_off + 64;
-    static constexpr int k_cnt_off = k_qmask_off + 32;
-    static constexpr int k_lut_off = k_qmask_off + 64;
+    static constexpr int k_q_off = 0;
+    static constexpr int k_q_bytes = k_dm_nw * 8 * k_gqa_d * 2;  // 32768 B (reused by htbl & s_out)
+    static constexpr int k_kv_off = k_q_off + k_q_bytes;         // 32768
+    static constexpr int k_kv_bytes = k_dm_tile * k_gqa_d * 2;   // 8192 B (shared K then V)
+    static constexpr int k_ulist_off = k_kv_off + k_kv_bytes;    // 40960
+    static constexpr int k_ulist_bytes = k_ulist_max * static_cast<int>(sizeof(uint32_t));  // 8192
+    static constexpr int k_tok_off = k_ulist_off + k_ulist_bytes;                           // 49152
+    static constexpr int k_qmask_off = k_tok_off + 64;                                      // 49216
+    static constexpr int k_cnt_off = k_qmask_off + 32;                                      // 49248
+    static constexpr int k_lut_off = k_qmask_off + 64;                                      // 49280
     static constexpr int k_bytes = k_lut_off + (IsSeal ? k_seal_lut_bytes : 0);
 };
 
-static_assert(GqaTcSparseMSmem<false>::k_bytes <= 32768);
-static_assert(GqaTcSparseMSmem<true>::k_bytes <= 32768);
-static_assert(GqaTcSparseMSmem<false>::k_tok_off >=
-              GqaTcSparseMSmem<false>::k_work_off + 4 * 8 * k_gqa_d * 2);
-static_assert(GqaTcSparseMSmem<false>::k_bytes >= k_dm_nw * 2 * k_gqa_d * 4);
-
-template <class Tag>
-__device__ __forceinline__ void gqa_tc_qk_score_reg(const uint16_t* s_k,
-                                                    const uint32_t (&qb)[k_gqa_tc_dch / 2][2],
-                                                    int lane, float (&s)[4]) {
-    s[0] = s[1] = s[2] = s[3] = 0.0f;
-#pragma unroll 4
-    for (int kk = 0; kk < k_gqa_tc_dch / 2; ++kk) {
-        uint32_t ka[4];
-        ldmatrix_x4(ka, s_k + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
-        if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-            mma_m16n8k16_bf16(s, ka, qb[kk][0], qb[kk][1]);
-        } else {
-            mma_m16n8k16_f16(s, ka, qb[kk][0], qb[kk][1]);
-        }
-    }
-}
+static_assert(GqaTcSparseMSmem<false>::k_q_bytes >=
+              GqaTcSparseMSmem<false>::k_htbl_size * static_cast<int>(sizeof(uint32_t)));
+static_assert(GqaTcSparseMSmem<false>::k_q_bytes >= k_dm_nw * 2 * k_gqa_d * 4);
+static_assert(GqaTcSparseMSmem<false>::k_bytes <= 50688);
+static_assert(GqaTcSparseMSmem<true>::k_bytes <= 50688);
 
 template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_tc_tok_kv_paged_cta(
@@ -1268,11 +1251,10 @@ gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float sc
         return;
     }
 
+    auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
+    auto* const htbl = reinterpret_cast<uint32_t*>(smc + S::k_q_off);
+    auto* const s_kv = reinterpret_cast<uint16_t*>(smc + S::k_kv_off);
     auto* const u_list = reinterpret_cast<uint32_t*>(smc + S::k_ulist_off);
-    auto* const htbl = reinterpret_cast<uint32_t*>(smc + S::k_work_off);
-    auto* const s_q_half = reinterpret_cast<uint16_t*>(smc + S::k_work_off);
-    auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
-    auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
     auto* const s_tok = reinterpret_cast<int*>(smc + S::k_tok_off);
     auto* const s_qmask = reinterpret_cast<uint8_t*>(smc + S::k_qmask_off);
     auto* const s_cnt = reinterpret_cast<uint32_t*>(smc + S::k_cnt_off);
@@ -1389,27 +1371,15 @@ gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float sc
             continue;
         }
 
-        uint32_t qb[k_gqa_tc_dch / 2][2];
-        for (int half = 0; half < 2; ++half) {
-            if ((warp >> 2) == half) {
-                uint16_t* const s_q_w = s_q_half + (warp & 3) * 8 * k_gqa_d;
-                if (has_row) {
-                    for (int r = 0; r < 8; ++r) {
-                        stage_paged_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + local_r,
-                                               q_heads, q_ptr, lane);
-                    }
-                } else {
-                    for (int r = 0; r < 8; ++r) gqa_tc_store_zero_row(s_q_w, r, lane);
-                }
-                __syncwarp();
-#pragma unroll
-                for (int kk = 0; kk < k_gqa_tc_dch / 2; ++kk) {
-                    ldmatrix_x2(qb[kk], s_q_w + swizzle_chunk<k_gqa_tc_dch>(
-                                                    lane & 7, kk * 2 + ((lane >> 3) & 1)));
-                }
+        if (has_row) {
+            uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+            for (int r = 0; r < 8; ++r) {
+                stage_paged_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + local_r, q_heads,
+                                       q_ptr, lane);
             }
-            __syncthreads();
         }
+        __syncthreads();
+        const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
 
         float o[k_gqa_d / 16][4];
 #pragma unroll
@@ -1456,16 +1426,9 @@ gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float sc
             __syncthreads();
 
             stage_tc_tok_kv_paged_cta<Tag, false>(
-                s_k, s_tok, args.k_cache, args.aux_cache, args.k_page_stride_bytes,
+                s_kv, s_tok, args.k_cache, args.aux_cache, args.k_page_stride_bytes,
                 args.aux_page_stride_bytes, k_sink, k_win, seal_stash, bt, args.max_pages_per_slot,
                 kv_heads, g, pos0, row0, boundary, s_lut, tid, warp, lane);
-            if constexpr (!Tag::k_is_seal) {
-                stage_tc_tok_kv_paged_cta<Tag, true>(
-                    s_v, s_tok, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
-                    args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt,
-                    args.max_pages_per_slot, kv_heads, g, pos0, row0, boundary, s_lut, tid, warp,
-                    lane);
-            }
             __syncthreads();
 
             const uint32_t my_row_mask =
@@ -1475,23 +1438,20 @@ gqa_decode_paged_sparse_slot_tc_kernel(GqaDecodePaged args, int splits, float sc
             uint32_t pb1 = 0u;
             if (active_tile) {
                 float s[4];
-                gqa_tc_qk_score_reg<Tag>(s_k, qb, lane, s);
+                gqa_tc_qk_score<Tag>(s_kv, s_q_w, lane, s);
                 const bool v0 = ((my_row_mask >> gid) & 1u) != 0u;
                 const bool v1 = ((my_row_mask >> (gid + 8)) & 1u) != 0u;
                 gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
             }
 
-            if constexpr (Tag::k_is_seal) {
-                __syncthreads();
-                stage_tc_tok_kv_paged_cta<Tag, true>(
-                    s_v, s_tok, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
-                    args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt,
-                    args.max_pages_per_slot, kv_heads, g, pos0, row0, boundary, s_lut, tid, warp,
-                    lane);
-                __syncthreads();
-            }
+            __syncthreads();
+            stage_tc_tok_kv_paged_cta<Tag, true>(
+                s_kv, s_tok, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
+                args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt, args.max_pages_per_slot,
+                kv_heads, g, pos0, row0, boundary, s_lut, tid, warp, lane);
+            __syncthreads();
 
-            if (active_tile) gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
+            if (active_tile) gqa_tc_accum_v<false>(s_kv, pb0, pb1, lane, o);
             if (tile_idx + 1 < tile_hi) __syncthreads();
         }
 

@@ -1671,7 +1671,31 @@ bool test_gqa_sparse_slot_and_par_qsa_parity(GpuContext& ctx, Rng& rng) {
         std::vector<double> ref(ref_f.begin(), ref_f.end());
         char label[96];
         std::snprintf(label, sizeof(label), "gqa_decode_paged_sparse_slot[%s]", kv::name_of(fmt).data());
-        ok &= OracleCheck{label, 0.005, 0.005, 0.0}(got, ref);
+        const bool pass_split = OracleCheck{label, 0.005, 0.005, 0.0}(got, ref);
+        if (!pass_split) {
+            for (int r = 0; r < k_rows; ++r) {
+                double max_d = 0.0;
+                for (int i = 0; i < k_q_heads * k_d; ++i) {
+                    const std::size_t idx = static_cast<std::size_t>(r * k_q_heads * k_d + i);
+                    max_d = std::max(max_d, std::abs(static_cast<double>(got[idx]) - ref[idx]));
+                }
+                std::printf("  row %d max_abs_diff=%.6f\n", r, max_d);
+            }
+            // Also check splits=1
+            dec.read_only_verify = true;
+            dec.scratch = nullptr;
+            dec.scratch_bytes = 0;
+            dec.out = d_out_grouped.get();
+            attn::gqa_decode_paged(dec, ctx.stream.get());
+            ctx.sync();
+            const auto got1 = bf16_download(d_out_grouped);
+            double max_d1 = 0.0;
+            for (std::size_t i = 0; i < got1.size(); ++i) {
+                max_d1 = std::max(max_d1, std::abs(static_cast<double>(got1[i]) - ref[i]));
+            }
+            std::printf("  splits=1 max_abs_diff=%.6f\n", max_d1);
+        }
+        ok &= pass_split;
     }
     return ok;
 }
