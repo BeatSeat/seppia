@@ -1369,6 +1369,11 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     return c.total_bytes();
 }
 
+std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                         int max_chunk_rows) {
+    return measure_commit_scratch_bytes(cfg, weight_format, nullptr, max_chunk_rows);
+}
+
 DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                  const std::filesystem::path& model_path,
                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)

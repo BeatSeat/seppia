@@ -687,7 +687,9 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                 neural_slots.size() * static_cast<std::size_t>(stride_tokens), 0.0f);
             std::vector<int32_t> neural_counts(neural_slots.size(), 0);
             const int neural_row_cap =
-                (active_decode_count >= 5) ? std::min(verify_row_cap, 32) : verify_row_cap;
+                (active_decode_count >= 5 && batch_spec_.has_offloaded_experts)
+                    ? std::min(verify_row_cap, 32)
+                    : verify_row_cap;
             const draft::BatchProposeHandle handle = drafter_->propose_slots_begin(
                 draft::Source::neural, neural_slots, neural_row_cap, runtime_.stream());
             if (handle.pending) {
@@ -1107,7 +1109,9 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
     }
     if (!next_slots.empty()) {
         const int neural_row_cap =
-            (surviving_decode_count >= 5) ? std::min(eff_verify_cap, 32) : eff_verify_cap;
+            (surviving_decode_count >= 5 && batch_spec_.has_offloaded_experts)
+                ? std::min(eff_verify_cap, 32)
+                : eff_verify_cap;
         next_pending.handle = drafter_->propose_slots_begin(
             draft::Source::neural, next_slots, neural_row_cap, runtime_.stream());
     }
@@ -1180,7 +1184,7 @@ void Loop::step_batched_decode() {
     const int page_tokens = kv_pool_.config().page_tokens;
     const draft::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
-    constexpr int k_fused_batch_verify_cap = 32;
+    constexpr int k_fused_batch_verify_cap = draft::k_batch_max_verify_rows;
     const int max_verify_rows = models::floor_verify_bucket_rows(
         std::min(batch_spec_.max_spec_verify_rows, k_fused_batch_verify_cap));
     const int eff_verify_cap = draft::effective_verify_row_cap(

@@ -59,8 +59,8 @@ void test_spec_policy_offloaded_moe_guard() {
     SEPPIA_TEST_EQ(effective_verify_row_cap(1, 128, false), 128);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, false), 32);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, true), 20);
-    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 48);
-    SEPPIA_TEST_EQ(effective_verify_row_cap(8, 128, false), 48);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 64);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(8, 128, false), 64);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, true), 20);
 
     const std::array<float, 7> high_probs = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
@@ -283,10 +283,21 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
         c8_hi[static_cast<std::size_t>(i)] = {i, 5, 5, true, false, hi_probs.data()};
     }
     const draft::BatchWindowPlan c8_plan =
-        draft::plan_batch_window(c8_hi, 48, false, 0.15f, 8, &policy);
+        draft::plan_batch_window(c8_hi, 64, false, 0.15f, 8, &policy);
     SEPPIA_TEST_CHECK(c8_plan.use_spec);
     SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows >= 32);
-    SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows <= 48);
+    SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows <= 64);
+
+    // DeepInfer DSpark asymmetric slot_accept_ema test: identical raw probs, different slot EMAs.
+    std::array<draft::SlotDraftCandidate, 8> c8_asym{};
+    for (int i = 0; i < 8; ++i) {
+        const float ema = (i < 4) ? 0.90f : 0.15f;
+        c8_asym[static_cast<std::size_t>(i)] = {i, 5, 5, true, false, mid_probs.data(), ema};
+    }
+    const draft::BatchWindowPlan c8_asym_plan =
+        draft::plan_batch_window(c8_asym, 48, false, 0.15f, 8, &policy);
+    SEPPIA_TEST_CHECK(c8_asym_plan.use_spec);
+    SEPPIA_TEST_CHECK(c8_asym_plan.chosen_drafts[0] > c8_asym_plan.chosen_drafts[7]);
 }
 
 }  // namespace
